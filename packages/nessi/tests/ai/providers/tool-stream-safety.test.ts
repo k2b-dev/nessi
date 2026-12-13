@@ -95,3 +95,23 @@ it.each(["openrouter", "hetzner"] as const)("sends the documented %s request and
   expect(requests[0]?.body).not.toHaveProperty("max_completion_tokens");
   expect(result).toMatchObject({ output: { ok: true }, usage: { total: 14 }, structuredMeta: { mode: "native" } });
 });
+
+it("matches an index-free continuation by id instead of its position in the frame", async () => {
+  stream(
+    frame({ tool_calls: [call(0, "a", "save", '{"a":'), call(1, "b", "save", '{"b":')] }),
+    frame({ tool_calls: [{ id: "b", function: { arguments: "2}" } }] }),
+    frame({ tool_calls: [{ id: "a", function: { arguments: "1}" } }] }, "tool_calls"),
+  );
+  expect((await complete(provider, { messages: [] })).message.content).toEqual([
+    { type: "tool_call", id: "a", name: "save", args: { a: 1 } },
+    { type: "tool_call", id: "b", name: "save", args: { b: 2 } },
+  ]);
+});
+
+it("never guesses which of two calls an unaddressed fragment belongs to", async () => {
+  stream(
+    frame({ tool_calls: [call(0, "a", "save", ""), call(1, "b", "save", "")] }),
+    frame({ tool_calls: [{ function: { arguments: '{"value":1}' } }] }, "tool_calls"),
+  );
+  expect(await run()).toMatchObject({ effects: 0, end: { reason: "error" } });
+});

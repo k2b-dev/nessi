@@ -72,23 +72,10 @@ type SSEChunk = {
       reasoning_content?: string | null;
       reasoning_details?: ReasoningDetail[];
       tool_calls?: Array<{
-        index: number;
+        index?: number;
         id?: string;
         function?: { name?: string; arguments?: string };
         extra_content?: GoogleExtraContent;
-      }>;
-    };
-    message?: {
-      role?: string;
-      content?: OAIResponseContent;
-      refusal?: string | null;
-      reasoning?: string | null;
-      reasoning_content?: string | null;
-      reasoning_details?: ReasoningDetail[];
-      tool_calls?: Array<{
-        id?: string;
-        type?: string;
-        function?: { name?: string; arguments?: string };
       }>;
     };
     finish_reason: string | null;
@@ -339,8 +326,8 @@ export const openAICompatible = (config: OpenAICompatibleConfig): Provider => {
         return;
       }
 
-      type ToolBuffer = { callId: string; hasId: boolean; name: string; earlyArgs: string; started: boolean; signature?: string };
-      const ids = new Set<string>();
+      type ToolBuffer = { index: number; callId: string; hasId: boolean; name: string; earlyArgs: string; started: boolean; signature?: string };
+      const byId = new Map<string, ToolBuffer>();
       let argumentChars = 0;
       const signatureOf = (toolCall: { extra_content?: GoogleExtraContent }) =>
         config.compat?.toolCallSignatures === "google" ? toolCall.extra_content?.google?.thought_signature || undefined : undefined;
@@ -411,6 +398,7 @@ export const openAICompatible = (config: OpenAICompatibleConfig): Provider => {
           };
         }
         toolBuffers.clear();
+        byId.clear();
         pendingToolCalls.length = 0;
       };
 
@@ -482,22 +470,26 @@ export const openAICompatible = (config: OpenAICompatibleConfig): Provider => {
         if (delta.tool_calls) {
           yield* contentSpans(contentReasoning.flush());
           for (const [position, toolCall] of delta.tool_calls.entries()) {
-            const index = toolCall.index ?? position;
             const id = toolCall.id?.trim() ? toolCall.id : undefined;
-            let buffer = toolBuffers.get(index);
+            const named = id ? byId.get(id) : undefined;
+            const index = toolCall.index ?? named?.index ?? position;
+            // A missing index is common on continuations. Never assign an unaddressed
+            // argument fragment to the first of several active calls by accident.
+            if (!Number.isSafeInteger(index) || index < 0 || (named && named.index !== index)
+              || (!id && toolCall.index == null && pendingToolCalls.length > 1 && delta.tool_calls.length === 1)) {
+              if (latestUsage) yield { type: "usage", usage: latestUsage };
+              yield { type: "error", error: "Ambiguous tool call id or index in one response.", retryable: false };
+              return;
+            }
+            let buffer = named ?? toolBuffers.get(index);
             // A new id can reuse an index. The first id may arrive after the arguments.
             if (!buffer || (id && buffer.hasId && id !== buffer.callId)) {
-              buffer = { callId: `${idPrefix}-${index}`, hasId: false, name: "", earlyArgs: "", started: false };
-              toolBuffers.set(index, buffer);
+              buffer = { index, callId: `${idPrefix}-${index}`, hasId: false, name: "", earlyArgs: "", started: false };
               pendingToolCalls.push(buffer);
             }
+            toolBuffers.set(index, buffer);
             if (id && !buffer.hasId) {
-              if (ids.has(id)) {
-                if (latestUsage) yield { type: "usage", usage: latestUsage };
-                yield { type: "error", error: "Duplicate tool call id in one response.", retryable: false };
-                return;
-              }
-              ids.add(id);
+              byId.set(id, buffer);
               buffer.callId = id;
               buffer.hasId = true;
             }
