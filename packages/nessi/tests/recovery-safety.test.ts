@@ -176,3 +176,40 @@ it("does not execute when recording the start fails", async () => {
   expect(await results(store)).toEqual([]);
   expect(effects).toBe(0);
 });
+
+it("applies steering after a resumed terminal result", async () => {
+  const store = memoryStore();
+  const tool = defineTool({ ...config, terminal: true }).server(async () => "done");
+  const options = { store, systemPrompt: "", provider: calls("a"), tools: [tool] };
+  for await (const event of nessi({ ...options, input: "go" })) if (event.type === "tool_execution_start") break;
+  const loop = nessi(options);
+  loop.steer("next");
+  const events = await collect(loop);
+  expect(events.filter(e => e.type === "steer_applied")).toHaveLength(1);
+  expect(events.filter(e => e.type === "turn_start")).toHaveLength(2);
+});
+
+it("does not start later tools after a terminal effect with a lost result", async () => {
+  const store = failFirstWrite();
+  let effects = 0;
+  const tool = defineTool({ ...config, terminal: true }).server(async () => ++effects);
+  const options = { store, systemPrompt: "", provider: calls("a", "b"), tools: [tool] };
+  await collect(nessi({ ...options, input: "go" }));
+  await collect(nessi(options));
+  expect(effects).toBe(1);
+  expect((await results(store)).map(m => m.reason)).toEqual(["not_returned", "not_run"]);
+});
+
+it("keeps the complete response on turn_end when append rejects after committing", async () => {
+  const store = memoryStore();
+  const append = store.append;
+  store.append = async message => {
+    await append(message);
+    if (message.role === "assistant") throw new Error("lease lost after append");
+  };
+  const events = await collect(nessi({ store, input: "go", systemPrompt: "", provider: calls("a") }));
+  const message = (await store.load()).at(-1)?.message;
+  if (message?.role !== "assistant") throw new Error("Missing stored response");
+  expect(events.filter(e => e.type === "turn_end").map(e => e.message)).toEqual([message]);
+  expect(events.at(-1)).toMatchObject({ reason: "error" });
+});

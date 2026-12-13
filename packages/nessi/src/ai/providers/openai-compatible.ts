@@ -101,6 +101,10 @@ const normalizeToolCallIds = (mode: OpenAICompatibleConfig["compat"]) =>
 const finishReason = (previous: AssistantStopReason | undefined, reason: string): AssistantStopReason => {
   if (previous === "error") return previous;
   switch (reason) {
+    case "eos":
+    case "eos_token":
+    case "stop_sequence":
+    case "end_turn":
     case "stop":
     case "end": return previous ?? "stop";
     case "tool_calls":

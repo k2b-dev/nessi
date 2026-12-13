@@ -353,8 +353,9 @@ export type StoreEntry = {
 export type SessionStore = {
   load(): Promise<StoreEntry[]>;
   /**
-   * Optional for single-writer stores. Durably change started from false to true on the
-   * latest assistant's call before execution. Reject on missing or already started calls.
+   * Optional. Atomically change started from false to true for this call on the latest
+   * assistant response. Parallel calls can update sibling marks concurrently. Preserve
+   * those updates, reject missing or already started calls, and resolve only after commit.
    */
   markToolStarted?(callId: string): Promise<void>;
   append(message: Message, opts?: { seq?: number; kind?: "message" | "summary" }): Promise<void>;

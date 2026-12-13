@@ -177,3 +177,24 @@ it.each(["error", "interrupted", "max_tokens", "tool_use"] as const)("keeps hist
   expect(events.at(-1)).toMatchObject({ reason: "error", result: { applied: false } });
   expect((await store.load()).map(entry => entry.message)).toEqual([userMessage("original")]);
 });
+
+it("settles an in-flight write before an aborted compaction ends", async () => {
+  const write = Promise.withResolvers<void>();
+  const order: string[] = [];
+  const loop = compact({
+    provider, store: memoryStore(),
+    compact: async () => { await write.promise; order.push("settled"); },
+  });
+  const consume = (async () => {
+    for await (const event of loop) {
+      if (event.type === "compaction_start") {
+        loop.abort();
+        setTimeout(() => write.resolve(), 0);
+      }
+      if (event.type === "loop_end") order.push(event.reason);
+    }
+  })();
+  await consume;
+  await write.promise;
+  expect(order).toEqual(["settled", "aborted"]);
+});

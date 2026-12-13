@@ -130,3 +130,8 @@ it("retains the failure code and cost when a gateway reports a network interrupt
   const result = await complete(provider, { messages: [] }).catch((error: unknown) => error);
   expect(result).toMatchObject({ kind: "provider_error", code: "network_error", retryable: true, usage: { total: 14 } });
 });
+
+it.each(["eos", "eos_token", "stop_sequence", "end_turn"])("accepts a text response ending in %s", async reason => {
+  stream(frame({ content: "done" }, reason));
+  expect(await run()).toMatchObject({ effects: 0, end: { reason: "stop" } });
+});

@@ -26,7 +26,6 @@ const snapshotTiming = (
     actionWaitMs: timing.actionWaitMs,
   }, usage);
 
-
 export function createLoopEvents(agentId: string, loopId: string) {
   const loopTurns: LoopTurnAggregate[] = [];
   const loopIssues: LoopIssueAggregate[] = [];
@@ -58,7 +57,7 @@ export function createLoopEvents(agentId: string, loopId: string) {
 
   const recordIssue = (
     issue: NessiIssue,
-    turn?: { issues: LoopIssueAggregate[]; toolIssues: LoopToolIssueAggregate[] },
+    turn?: TurnIssues,
   ) => {
     loopIssues.push({ ...issue });
     if (turn) {
@@ -69,7 +68,7 @@ export function createLoopEvents(agentId: string, loopId: string) {
 
   const issueEvent = (
     issue: NessiIssue,
-    turn?: { turnId: string; turnIndex: number },
+    turn?: TurnContext,
   ): Extract<OutboundEvent, { type: "issue" }> => ({
     type: "issue",
     agentId,
@@ -90,8 +89,9 @@ export function createLoopEvents(agentId: string, loopId: string) {
       usage: cloneUsage(usage),
       stopReason: message.stopReason,
       toolCalls,
-      ...(issues.length > 0 ? { issues: issues.map((issue) => ({ ...issue })) } : {}),
-      ...(toolIssues.length > 0 ? { toolIssues: toolIssues.map((issue) => ({ ...issue })) } : {}),
+      // Tool outcomes can still add issues. aggregateFromTurns snapshots them at loop_end.
+      issues,
+      toolIssues,
     };
     loopTurns.push(turn);
   };

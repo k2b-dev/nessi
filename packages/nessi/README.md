@@ -148,7 +148,7 @@ store to find out whether the write committed.
 | The response was interrupted, failed or cut off | No calls run. The model sees `not_run`. |
 | The tool was never started | Validate it against the current definition and request any required approval. |
 | A server call may have started | Return `not_returned` unless replay was safe and is still safe. |
-| A terminal tool succeeded | Mark later calls `not_run` and finish without another model request. |
+| A terminal tool succeeded or its effect is uncertain | Mark later calls `not_run` and finish without another model request. |
 | A client result is missing | Request it again. The application must deduplicate client actions. |
 
 `replay` defaults to `"unsafe"`. Use `"safe"` for repeatable reads or when
@@ -177,7 +177,7 @@ for await (const event of resumed) await handleEvent(event);
 ```
 
 A tool with `terminal: true` runs serially. Its first successful result ends
-the response. Each tool's `timeoutMs` covers the approval, execution, nested
+the response. An uncertain terminal outcome also blocks later calls. Each tool's `timeoutMs` covers the approval, execution, nested
 questions and historical projection together. Cancellation is cooperative.
 Use `ctx.signal` and check it before performing an external action.
 
@@ -468,10 +468,13 @@ block and issue sequence stays unchanged. `complete()` ignores previews;
   A legacy server call uses its current replay policy. A saved approval alone
   no longer restarts a possibly executed unsafe call. Check pending actions
   before upgrading. Stores with only `load` and `append` remain supported.
+- Live approval waits now use part of the tool's `timeoutMs`. Allocate time
+  for both the decision and the action, or pause and resume with a durable
+  store that records starts.
 - An unknown finish reason, a filter or a network failure prevents tool
   execution. Repeated IDs within a response are ambiguous and fail the run.
   Stream records and total tool argument text per response each have an
-  8 Mi character limit. A valid final call still works with `stop` or
+  limit of 8,388,608 characters. A valid final call still works with `stop` or
   `[DONE]` alone.
 - `maxTurns` applies per prompt. Steering starts a fresh prompt budget.
   `maxToolResultChars` now includes the omission marker. Truncation affects
@@ -486,7 +489,8 @@ Return `null` to skip, or return the promise that writes the summary. Pass
 nonempty summary text before replacing history. The supplied
 `ctx.store.append(message, { kind: "summary", seq })` rejects empty and
 incomplete summaries. If your application writes directly to a database,
-enforce those checks there. Routine failures emit an issue and keep the
+enforce those checks there. Honor cancellation in the callback. A draining
+loop waits for the operation to settle before reporting its end. Routine failures emit an issue and keep the
 current history. Overflow permits one forced compaction and retry.
 
 ## Provider timeouts

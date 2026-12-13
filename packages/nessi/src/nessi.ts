@@ -165,6 +165,7 @@ export const nessi = (options: NessiOptions): NessiLoop => {
     let eventTurnIndex = 0;
     let compactionRetried = false;
     let consecutiveMalformedTurns = 0;
+    let done = false;
     const prepareProviderMessages = (sourceEntries: StoreEntry[]): Message[] => {
       const rawMessages = sourceEntries.map((entry) => entry.message);
       const projectedMessages = closeUnansweredToolCalls(projectHistoricalToolResults(rawMessages, loopId));
@@ -188,17 +189,9 @@ export const nessi = (options: NessiOptions): NessiLoop => {
         const resumeCtx = { turnId: createTurnId(attemptId, eventTurnIndex, "resume"), turnIndex: eventTurnIndex };
         const entries = await store.load();
         consecutiveMalformedTurns = trailingMalformedTurns(entries);
-        const terminal = yield* resumePendingToolCalls(entries, resumeCtx);
+        done = yield* resumePendingToolCalls(entries, resumeCtx);
         actions.clear();
         if (loopTurns.length) eventTurnIndex++;
-        if (terminal && !signal.aborted) {
-          yield loopEndEvent("stop");
-          return;
-        }
-        if (signal.aborted) {
-          yield loopEndEvent("aborted");
-          return;
-        }
       }
 
       while (true) {
@@ -208,7 +201,13 @@ export const nessi = (options: NessiOptions): NessiLoop => {
         }
 
         const steeringApplied = yield* applyPendingSteering();
+        signal.throwIfAborted();
+        if (done && !steeringApplied) {
+          yield loopEndEvent("stop");
+          return;
+        }
         if (steeringApplied) {
+          done = false;
           providerTurn = 0;
           compactionRetried = false;
           consecutiveMalformedTurns = 0;
@@ -324,80 +323,41 @@ export const nessi = (options: NessiOptions): NessiLoop => {
           turnIssues.issues,
           turnIssues.toolIssues,
         );
-        await store.append(assistantMessage);
-        for (const { call, result } of malformedCalls) {
-          await store.append({ role: "tool_result", callId: call.id, name: call.name, result, reason: "malformed_tool_call", isError: true });
-        }
-
-        // The provider stopped the answer itself (content filter, safety, malformed call): its
-        // tool calls are not executed and the loop ends with an error.
-        if (stopReason === "error") {
-          const issue: NessiIssue = {
-            kind: "provider_error",
-            message: `${provider.name} stopped the response early (finish reason "error").`,
-            retryable: false,
-          };
-          recordIssue(issue, turnIssues);
-          const recordedTurn = loopTurns[loopTurns.length - 1];
-          if (recordedTurn?.message === assistantMessage) recordedTurn.issues = turnIssues.issues.map((item) => ({ ...item }));
-          yield issueEvent(issue, turnCtx);
-          yield { type: "turn_end", agentId, loopId, ...turnCtx, message: assistantMessage };
-          yield loopEndEvent("error");
-          return;
-        }
-
-        // A response cut off at the output limit may lack calls or text it meant to send, and its
-        // calls may depend on them, so none of them runs. The model retries as for malformed calls.
         const cutOff = stopReason === "max_tokens" && toolCalls.length > 0;
         const unusable = malformedIssues.length > 0 || cutOff;
         consecutiveMalformedTurns = unusable ? consecutiveMalformedTurns + 1 : 0;
-
-        let terminalToolCompleted: boolean;
+        let failed = false;
         try {
-          terminalToolCompleted = yield* runCalls(callGroups, toolSnapshot, turnCtx, aggregateToolCalls, turnIssues, undefined, cutOff);
-        } catch (error) {
-          const recordedTurn = loopTurns.at(-1)!;
-          recordedTurn.issues = turnIssues.issues;
-          recordedTurn.toolIssues = turnIssues.toolIssues;
-          yield { type: "turn_end", agentId, loopId, ...turnCtx, message: assistantMessage };
-          throw error;
-        }
+          await store.append(assistantMessage);
+          for (const { call, result } of malformedCalls) {
+            await store.append({ role: "tool_result", callId: call.id, name: call.name, result, reason: "malformed_tool_call", isError: true });
+          }
 
-        actions.clear();
-        let malformedRetriesExhausted = false;
-        if (unusable && !terminalToolCompleted) {
-          if (consecutiveMalformedTurns > MALFORMED_RECOVERY_ATTEMPTS) {
-            const issue = malformedRecoveryExhausted();
+          if (stopReason === "error") {
+            const issue: NessiIssue = {
+              kind: "provider_error",
+              message: `${provider.name} stopped the response early (finish reason "error").`,
+              retryable: false,
+            };
             recordIssue(issue, turnIssues);
             yield issueEvent(issue, turnCtx);
-            malformedRetriesExhausted = true;
+            failed = true;
+          } else {
+            const terminal = yield* runCalls(callGroups, toolSnapshot, turnCtx, aggregateToolCalls, turnIssues, undefined, cutOff);
+            done = terminal || (toolCalls.length === 0 && !unusable);
+            if (!done && consecutiveMalformedTurns > MALFORMED_RECOVERY_ATTEMPTS) {
+              const issue = malformedRecoveryExhausted();
+              recordIssue(issue, turnIssues);
+              yield issueEvent(issue, turnCtx);
+              failed = true;
+            }
           }
+        } finally {
+          actions.clear();
+          yield { type: "turn_end", agentId, loopId, ...turnCtx, message: assistantMessage };
         }
-
-        const recordedTurn = loopTurns[loopTurns.length - 1];
-        if (recordedTurn?.message === assistantMessage) {
-          recordedTurn.issues = turnIssues.issues.map((issue) => ({ ...issue }));
-          recordedTurn.toolIssues = turnIssues.toolIssues.map((issue) => ({ ...issue }));
-        }
-
-        yield { type: "turn_end", agentId, loopId, ...turnCtx, message: assistantMessage };
-        if (malformedRetriesExhausted) {
-          yield loopEndEvent("error");
-          return;
-        }
-        if (signal.aborted) {
-          yield loopEndEvent("aborted");
-          return;
-        }
-        if (terminalToolCompleted || (toolCalls.length === 0 && !unusable)) {
-          const lateSteeringApplied = yield* applyPendingSteering();
-          if (lateSteeringApplied) {
-            providerTurn = 0;
-            compactionRetried = false;
-            consecutiveMalformedTurns = 0;
-            continue;
-          }
-          yield loopEndEvent("stop");
+        if (failed) {
+          yield loopEndEvent(signal.aborted ? "aborted" : "error");
           return;
         }
         providerTurn++;

@@ -102,7 +102,7 @@ export function createToolRunner(
   log: LoopEvents, store: SessionStore, signal: AbortSignal, actions: Actions,
   resolveToolSnapshot: () => Promise<ToolSnapshot>, maxParallelToolCalls: number,
 ) {
-  const { agentId, loopId, timing, loopTurns, recordIssue, recordAssistantTurn, issueEvent } = log;
+  const { agentId, loopId, timing, recordIssue, recordAssistantTurn, issueEvent } = log;
 
   async function* executeToolCall(
     call: ToolCallBlock, snapshot: ToolSnapshot, turnCtx: TurnContext, update: UpdateAggregateToolCall,
@@ -237,6 +237,7 @@ export function createToolRunner(
           update(call.id, { result: text, isError: true });
           recordIssue(issue, issues);
           yield issueEvent(issue, turnCtx);
+          if (reason === "not_returned" && (call.terminal || tool?.def.terminal)) terminal = true;
           continue;
         }
         yield* executeToolCall(call, snapshot, turnCtx, update, issues);
@@ -263,7 +264,10 @@ export function createToolRunner(
     for (const { message } of entries.slice(index + 1)) {
       if (message.role === "tool_result") resolved.set(message.callId, message);
     }
-    const terminal = calls.some(call => call.terminal && resolved.has(call.id) && !resolved.get(call.id)?.isError);
+    const terminal = calls.some(call => {
+      const result = resolved.get(call.id);
+      return call.terminal && result && (!result.isError || result.reason === "not_returned");
+    });
     const pending: ToolCallBlock[] = [];
     for (const call of calls) {
       if (resolved.has(call.id)) continue;
@@ -289,13 +293,11 @@ export function createToolRunner(
     // Only the work of this invocation contributes to usage and timing.
     const aggregate = pending.map(call => ({ callId: call.id, name: call.name, args: call.args }));
     const issues: TurnIssues = { issues: [], toolIssues: [] };
-    recordAssistantTurn(message, undefined, aggregate);
-    const turn = loopTurns.at(-1)!;
+    recordAssistantTurn(message, undefined, aggregate, issues.issues, issues.toolIssues);
     yield { type: "turn_start", agentId, loopId, ...turnCtx, resumed: true };
     try {
       return yield* runCalls(pending.map(call => [call]), snapshot, turnCtx, aggregate, issues, { uncertain, terminal }, stopReason === "max_tokens");
     } finally {
-      if (issues.issues.length) turn.issues = issues.issues;
       yield { type: "turn_end", agentId, loopId, ...turnCtx, message };
     }
   }

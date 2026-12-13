@@ -8,8 +8,6 @@ import type {
 } from "./types.js";
 import { createLoopId, followAbortSignal, zeroUsage, toErrorMessage } from "./utils.js";
 
-import { within } from "./actions.js";
-
 /** Manual, routine and overflow compactions share cancellation and summary checks. */
 export async function* runCompaction(
   compact: CompactFn, context: CompactContext & { signal: AbortSignal },
@@ -39,7 +37,9 @@ export async function* runCompaction(
   if (!operation) return false;
 
   // Observe a rejection even if the caller breaks on compaction_start.
-  const settled = within(operation, signal).then(() => ({ ok: true as const }), (error: unknown) => ({ ok: false as const, error }));
+  // An application may already be committing a checkpoint. Do not report loop_end
+  // until that operation settles, even when cancellation arrives in the meantime.
+  const settled = operation.then(() => ({ ok: true as const }), (error: unknown) => ({ ok: false as const, error }));
   yield { type: "compaction_start", ...fields };
   const result = await settled;
   yield { type: "compaction_end", ...fields };
