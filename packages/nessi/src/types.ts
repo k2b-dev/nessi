@@ -181,6 +181,8 @@ export type ToolDefinition<TInput extends z.ZodType = z.ZodType, TOutput extends
   outputSchema?: TOutput;
   /** Ask the app for approval before a server tool runs. Not supported on client tools. */
   needsApproval?: boolean;
+  /** A successful result ends this response and skips the remaining calls. */
+  terminal?: boolean;
   timeoutMs?: number | false;
   /**
    * Whether a resumed loop may run a server tool again when the run stopped while it was running,
@@ -255,6 +257,7 @@ export type NessiOptions = {
   compact?: CompactFn;
   /** Supplies pending steering messages at safe loop boundaries. */
   steering?: SteeringFn;
+  /** Provider turns per user prompt. Applying steering starts a fresh prompt budget. */
   maxTurns?: number;
   temperature?: number;
   maxOutputTokens?: number;
@@ -349,6 +352,11 @@ export type StoreEntry = {
 
 export type SessionStore = {
   load(): Promise<StoreEntry[]>;
+  /**
+   * Optional for single-writer stores. Durably change started from false to true on the
+   * latest assistant's call before execution. Reject on missing or already started calls.
+   */
+  markToolStarted?(callId: string): Promise<void>;
   append(message: Message, opts?: { seq?: number; kind?: "message" | "summary" }): Promise<void>;
 }
 

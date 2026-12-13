@@ -259,7 +259,7 @@ const runsInParallel = (tool: Tool | undefined): boolean =>
   tool?.kind === "server"
   && tool.def.concurrency === "parallel"
   && !tool.def.needsApproval
-  && !(tool.def as { terminal?: boolean }).terminal;
+  && !tool.def.terminal;
 
 /**
  * Splits a response's calls into the groups they run in, in order: consecutive parallel calls
@@ -418,59 +418,6 @@ const snapshotTiming = (
   }, usage);
 
 // ----------------------------------------------------------------------------
-// Aggregate reconstruction
-// ----------------------------------------------------------------------------
-
-const aggregateTurnsFromEntries = (entries: StoreEntry[]): LoopTurnAggregate[] => {
-  const messages = entries.filter((entry) => entry.kind === "message").map((entry) => entry.message);
-  const lastAssistantIdx = messages.findLastIndex((message) => message.role === "assistant");
-  if (lastAssistantIdx < 0) return [];
-
-  let start = 0;
-  for (let i = lastAssistantIdx - 1; i >= 0; i--) {
-    if (messages[i]?.role === "user") {
-      start = i + 1;
-      break;
-    }
-  }
-
-  const turns: LoopTurnAggregate[] = [];
-  for (let i = start; i < messages.length; i++) {
-    const message = messages[i];
-    if (message?.role !== "assistant") continue;
-
-    // Malformed calls stored for the model were never executable, as in the live aggregate.
-    const toolCalls = message.content
-      .filter((block): block is ToolCallBlock => block.type === "tool_call" && !isMalformedCallId(block.id))
-      .map((block): LoopToolCallAggregate => ({
-        callId: block.id,
-        name: block.name,
-        args: block.args,
-      }));
-    const byId = new Map(toolCalls.map((toolCall) => [toolCall.callId, toolCall]));
-
-    for (let j = i + 1; j < messages.length; j++) {
-      const next = messages[j];
-      if (!next || next.role === "assistant" || next.role === "user") break;
-      const toolCall = byId.get(next.callId);
-      if (toolCall) {
-        toolCall.result = next.result;
-        toolCall.isError = next.isError;
-      }
-    }
-
-    turns.push({
-      message,
-      usage: cloneUsage(message.usage),
-      stopReason: message.stopReason,
-      toolCalls,
-    });
-  }
-
-  return turns;
-}
-
-// ----------------------------------------------------------------------------
 // Delta coalescing
 // ----------------------------------------------------------------------------
 
@@ -494,12 +441,14 @@ const coalesceOutboundEvents = async function* (
   }
 
   const iterator = source[Symbol.asyncIterator]();
-  let next = iterator.next();
+  let next: Promise<IteratorResult<OutboundEvent>> | undefined;
   let buffer: BlockDeltaOutbound | undefined;
   let timer: Promise<{ type: "timer"; seq: number }> | undefined;
   let timerSeq = 0;
+  let handle: ReturnType<typeof setTimeout> | undefined;
 
   const clearTimer = () => {
+    clearTimeout(handle);
     timer = undefined;
     timerSeq++;
   };
@@ -507,7 +456,7 @@ const coalesceOutboundEvents = async function* (
   const startTimer = () => {
     if (!ms || timer) return;
     const seq = ++timerSeq;
-    timer = new Promise((resolve) => setTimeout(() => resolve({ type: "timer", seq }), ms));
+    timer = new Promise((resolve) => { handle = setTimeout(() => resolve({ type: "timer", seq }), ms); });
   };
 
   const flush = function* (): Generator<OutboundEvent> {
@@ -521,6 +470,7 @@ const coalesceOutboundEvents = async function* (
   let sourceDone = false;
   try {
     while (true) {
+      next ??= iterator.next();
       const raced = await (timer
         ? Promise.race([
             next.then((result) => ({ type: "event" as const, result })),
@@ -540,7 +490,7 @@ const coalesceOutboundEvents = async function* (
         yield* flush();
         return;
       }
-      next = iterator.next();
+      next = undefined;
       const event = result.value;
 
       if (event.type !== "block_delta") {
@@ -565,6 +515,7 @@ const coalesceOutboundEvents = async function* (
       }
     }
   } finally {
+    clearTimer();
     // Close the source when the consumer stops early. The loop is aborted first, so a source
     // request still in flight settles promptly; awaiting it keeps any history write it makes
     // (e.g. the interrupted assistant message) ahead of whatever the consumer does next.
@@ -614,6 +565,7 @@ export const nessi = (options: NessiOptions): NessiLoop => {
   const loopTurns: LoopTurnAggregate[] = [];
   const loopIssues: LoopIssueAggregate[] = [];
   const loopId = requestedLoopId?.trim() ? requestedLoopId : createLoopId();
+  const attemptId = `${loopId}:${createLoopId()}`;
   const timing: LoopTimingAccumulator = {
     generationMs: 0,
     toolExecutionMs: 0,
@@ -705,9 +657,9 @@ export const nessi = (options: NessiOptions): NessiLoop => {
     localSignal?: AbortSignal,
   ): Promise<T> => {
     while (true) {
+      if (abortController.signal.aborted) throw new LoopAbortedError();
       const bufferedIdx = deferredInbound.findIndex(match);
       if (bufferedIdx >= 0) return deferredInbound.splice(bufferedIdx, 1)[0] as T;
-      if (abortController.signal.aborted) throw new LoopAbortedError();
       const linked = linkedAbortSignal([abortController.signal, localSignal]);
       let inbound: InboundEvent;
       try {
@@ -886,8 +838,10 @@ export const nessi = (options: NessiOptions): NessiLoop => {
     runSignal: AbortSignal = signal,
   ): AsyncGenerator<OutboundEvent> {
     const eventFields = { agentId, loopId, ...turnCtx };
+    runSignal.throwIfAborted();
     yield { type: "tool_execution_start", ...eventFields, callId: tc.id, name: tc.name, args: tc.args };
 
+    runSignal.throwIfAborted();
     const tool = toolSnapshot.toolMap.get(tc.name);
     if (!tool) {
       yield* failToolCall(
@@ -977,7 +931,7 @@ export const nessi = (options: NessiOptions): NessiLoop => {
       return;
     }
 
-    if (tool.def.needsApproval) {
+    if (tc.needsApproval || tool.def.needsApproval) {
       const matchesApproval = (event: InboundEvent): event is Extract<InboundEvent, { type: "approval_response" }> =>
         event.type === "approval_response" && event.callId === tc.id;
       let actionWaitStartedAt: number | undefined;
@@ -1007,6 +961,11 @@ export const nessi = (options: NessiOptions): NessiLoop => {
       }
     }
 
+    runSignal.throwIfAborted();
+    if (store.markToolStarted && (tc.replay ?? tool.def.replay) !== "safe") {
+      await store.markToolStarted(tc.id);
+      runSignal.throwIfAborted();
+    }
     const toolAbort = new AbortController();
     const abortTool = () => toolAbort.abort(runSignal.reason);
     if (runSignal.aborted) abortTool();
@@ -1080,7 +1039,7 @@ export const nessi = (options: NessiOptions): NessiLoop => {
       // Settle once and capture rejections so a tool that finishes after a timeout or abort
       // cannot cause an unhandled rejection.
       const toolOutcome = Promise.resolve()
-        .then(() => tool.execute(validatedInput, ctx))
+        .then(() => { runSignal.throwIfAborted(); return tool.execute(validatedInput, ctx); })
         .then(
           (value) => ({ kind: "done" as const, result: value as unknown }),
           (error: unknown) => ({ kind: "failed" as const, error }),
@@ -1110,7 +1069,14 @@ export const nessi = (options: NessiOptions): NessiLoop => {
         ]);
 
         if (settled.kind === "aborted") throw new LoopAbortedError();
-        if (settled.kind === "failed") throw settled.error;
+        if (settled.kind === "failed") {
+          runSignal.throwIfAborted();
+          const issue = settled.error instanceof ToolExecutionFailure
+            ? settled.error.issue
+            : toolExecutionIssue("execution_failed", toErrorMessage(settled.error), tc);
+          yield* failToolCall(tc, turnCtx, updateAggregateToolCall, issue, turnIssues, finishToolExecution);
+          return;
+        }
 
         if (settled.kind === "timeout") {
           const issue = timeoutIssue();
@@ -1254,12 +1220,6 @@ export const nessi = (options: NessiOptions): NessiLoop => {
       }
       finishToolExecution();
       yield { type: "tool_execution_end", ...eventFields, callId: tc.id, name: tc.name, result };
-    } catch (error) {
-      if (error instanceof LoopAbortedError || runSignal.aborted) throw error;
-      const issue = error instanceof ToolExecutionFailure
-        ? error.issue
-        : toolExecutionIssue("execution_failed", toErrorMessage(error), tc);
-      yield* failToolCall(tc, turnCtx, updateAggregateToolCall, issue, turnIssues, finishToolExecution);
     } finally {
       finishToolExecution();
       if (timeoutHandle) clearTimeout(timeoutHandle);
@@ -1292,7 +1252,7 @@ export const nessi = (options: NessiOptions): NessiLoop => {
       resultWriters.set(call.id, async (message) => {
         await Promise.all(finished.slice(0, index).map((each) => each.promise));
         // After the group ended early, a late call does not change the history any more.
-        if (closed) throw new LoopAbortedError();
+        if (closed || groupSignal.aborted) throw new LoopAbortedError();
         await store.append(message);
       });
     });
@@ -1302,7 +1262,7 @@ export const nessi = (options: NessiOptions): NessiLoop => {
     let nextIndex = 0;
     let failure: { error: unknown } | undefined;
     const startCalls = () => {
-      while (!failure && running.size < maxParallelToolCalls && nextIndex < calls.length) {
+      while (!groupSignal.aborted && !failure && running.size < maxParallelToolCalls && nextIndex < calls.length) {
         const index = nextIndex++;
         const events = executeToolCall(calls[index]!, toolSnapshot, turnCtx, updateAggregateToolCall, turnIssues, groupSignal);
         running.set(index, { events, step: advance(index, events) });
@@ -1342,7 +1302,7 @@ export const nessi = (options: NessiOptions): NessiLoop => {
     if (failure) throw failure.error;
   }
 
-  const noopAggregateUpdate: UpdateAggregateToolCall = () => {};
+
 
   async function* runCompaction(operation: Promise<void>): AsyncGenerator<OutboundEvent> {
     yield { type: "compaction_start", agentId, loopId };
@@ -1353,115 +1313,98 @@ export const nessi = (options: NessiOptions): NessiLoop => {
     }
   }
 
-  /** Malformed-call recoveries the stored history already spent; set by a resumed loop. */
-  let resumedMalformedTurns = 0;
-
-  async function* resumePendingToolCalls(turnCtx: TurnContext): AsyncGenerator<OutboundEvent> {
-    const entries = await store.load();
-    resumedMalformedTurns = trailingMalformedTurns(entries);
-
-    let lastAssistantIdx = -1;
-    for (let i = entries.length - 1; i >= 0; i--) {
-      const role = entries[i]!.message.role;
-      if (role === "user") return;
-      if (role === "assistant") {
-        lastAssistantIdx = i;
-        break;
-      }
-    }
-    if (lastAssistantIdx < 0) return;
-
-    // Only a trailing assistant exchange continues in this loop; a trailing user message starts a fresh one.
-    loopTurns.splice(0, loopTurns.length, ...aggregateTurnsFromEntries(entries));
-
-    const entry = entries[lastAssistantIdx]!;
-    if (entry.kind === "summary") return;
-    const assistantMessage = entry.message as AssistantMessage;
-    // Calls from a response the provider stopped, or that the user aborted while it was still
-    // being generated, are never executed. They reach the provider as not run instead.
-    const stopped = assistantMessage.stopReason;
-    if (stopped === "error" || stopped === "interrupted" || stopped === "aborted") return;
-    const toolCallBlocks = assistantMessage.content.filter((block): block is ToolCallBlock => block.type === "tool_call");
-    if (toolCallBlocks.length === 0) return;
-
-    const resolvedCallIds = new Set<string>();
-    for (let i = lastAssistantIdx + 1; i < entries.length; i++) {
-      const message = entries[i]!.message;
-      if (message.role === "tool_result") resolvedCallIds.add(message.callId);
-    }
-
-    // A malformed call stored without its error result (the run stopped in between) gets it now.
-    for (const call of toolCallBlocks) {
-      if (isMalformedCallId(call.id) && !resolvedCallIds.has(call.id)) {
-        await appendErrorResult(call.id, call.name, malformedCallResult(), "malformed_tool_call");
-      }
-    }
-    const pending = toolCallBlocks.filter((block) => !resolvedCallIds.has(block.id) && !isMalformedCallId(block.id));
-    if (pending.length === 0) return;
-
-    // A cut-off response stored without the error results of its calls gets them now; they never run.
-    if (stopped === "max_tokens") {
-      const aggregateCalls = loopTurns.findLast((turn) => turn.message === assistantMessage)?.toolCalls ?? [];
-      for (const call of pending) {
-        await appendErrorResult(call.id, call.name, CUT_OFF_TOOL_RESULT, "not_run");
-        const aggregateCall = aggregateCalls.find((toolCall) => toolCall.callId === call.id);
-        if (aggregateCall) Object.assign(aggregateCall, { result: CUT_OFF_TOOL_RESULT, isError: true });
-      }
-      return;
-    }
-
-    const toolSnapshot = await resolveToolSnapshot();
-
-    const aggregateTurn = loopTurns.findLast((turn) => turn.message === assistantMessage);
-    const aggregateToolCallMap = new Map((aggregateTurn?.toolCalls ?? []).map((toolCall) => [toolCall.callId, toolCall]));
-    const updateAggregateToolCall = aggregateTurn
-      ? (callId: string, patch: Partial<LoopToolCallAggregate>) => {
-          const aggregateToolCall = aggregateToolCallMap.get(callId);
-          if (aggregateToolCall) Object.assign(aggregateToolCall, patch);
-        }
-      : noopAggregateUpdate;
-
-    const turnIssues = { issues: [] as LoopIssueAggregate[], toolIssues: [] as LoopToolIssueAggregate[] };
-    const syncResumedIssues = () => {
-      if (!aggregateTurn || turnIssues.issues.length === 0) return;
-      aggregateTurn.issues = [...(aggregateTurn.issues ?? []), ...turnIssues.issues.map((issue) => ({ ...issue }))];
-      aggregateTurn.toolIssues = [
-        ...(aggregateTurn.toolIssues ?? []),
-        ...turnIssues.toolIssues.map((issue) => ({ ...issue })),
-      ];
+  /** One execution policy for live and recovered turns. Only persisted results close calls. */
+  async function* runCalls(
+    calls: ToolCallBlock[][],
+    snapshot: ToolSnapshot,
+    turnCtx: TurnContext,
+    aggregate: LoopToolCallAggregate[],
+    issues: { issues: LoopIssueAggregate[]; toolIssues: LoopToolIssueAggregate[] },
+    recovery?: { uncertain: Set<string>; terminal: boolean },
+    cutOff = false,
+  ): AsyncGenerator<OutboundEvent, boolean> {
+    const byId = new Map(aggregate.map(call => [call.callId, call]));
+    const update: UpdateAggregateToolCall = (id, patch) => {
+      const call = byId.get(id);
+      if (call) Object.assign(call, patch);
     };
+    let terminal = recovery?.terminal ?? false;
+    for (const group of calls) {
+      signal.throwIfAborted();
+      if (group.length > 1 && !terminal && !cutOff) {
+        yield* executeParallelToolCalls(group, snapshot, turnCtx, update, issues);
+        continue;
+      }
+      for (const call of group) {
+        signal.throwIfAborted();
+        const tool = snapshot.toolMap.get(call.name);
+        const uncertain = recovery?.uncertain.has(call.id);
+        if (cutOff || terminal || uncertain) {
+          const reason = cutOff || terminal ? "not_run" : "not_returned";
+          const text = cutOff ? CUT_OFF_TOOL_RESULT : terminal ? AFTER_TERMINAL_TOOL_RESULT : NOT_RETURNED_TOOL_RESULT;
+          const issue = toolExecutionIssue(reason, text, call);
+          await appendErrorResult(call.id, call.name, text, reason);
+          update(call.id, { result: text, isError: true });
+          recordIssue(issue, issues);
+          yield issueEvent(issue, turnCtx);
+          continue;
+        }
+        yield* executeToolCall(call, snapshot, turnCtx, update, issues);
+        terminal = Boolean((call.terminal || tool?.def.terminal) && !byId.get(call.id)?.isError);
+      }
+    }
+    return terminal;
+  }
+
+  async function* resumePendingToolCalls(
+    entries: StoreEntry[], turnCtx: TurnContext,
+  ): AsyncGenerator<OutboundEvent, boolean> {
+    const index = entries.findLastIndex(entry => entry.message.role !== "tool_result");
+    const entry = entries[index];
+    if (!entry || entry.kind === "summary" || entry.message.role !== "assistant") return false;
+    const message = entry.message;
+    const { stopReason } = message;
+    if (stopReason === "error" || stopReason === "interrupted" || stopReason === "aborted") return false;
+    const calls = message.content.filter(block => block.type === "tool_call");
+    const resolved = new Map<string, ToolResultMessage>();
+    for (const { message } of entries.slice(index + 1)) {
+      if (message.role === "tool_result") resolved.set(message.callId, message);
+    }
+    const terminal = calls.some(call => call.terminal && resolved.has(call.id) && !resolved.get(call.id)?.isError);
+    const pending: ToolCallBlock[] = [];
+    for (const call of calls) {
+      if (resolved.has(call.id)) continue;
+      if (isMalformedCallId(call.id)) {
+        await appendErrorResult(call.id, call.name, malformedCallResult(), "malformed_tool_call");
+      } else pending.push(call);
+    }
+    if (!pending.length) return terminal;
+    const snapshot = await resolveToolSnapshot();
+    // With only append/load the first missing group may have run. Newer stores can prove
+    // individual starts. An unsafe policy at either end rules out replay.
+    const uncertain = new Set<string>();
+    const firstGroup = new Set(parallelGroupOf(calls, pending[0]!));
+    for (const call of pending) {
+      const tool = snapshot.toolMap.get(call.name);
+      if (tool?.kind !== "server") continue;
+      if (call.started === false && store.markToolStarted) continue;
+      if (call.started !== true && !firstGroup.has(call)) continue;
+      if (tool.def.replay === "safe" && call.replay !== "unsafe") continue;
+      uncertain.add(call.id);
+    }
+
+    // Only the work of this invocation contributes to usage and timing.
+    const aggregate = pending.map(call => ({ callId: call.id, name: call.name, args: call.args }));
+    const issues = { issues: [] as LoopIssueAggregate[], toolIssues: [] as LoopToolIssueAggregate[] };
+    recordAssistantTurn(message, undefined, aggregate);
+    const turn = loopTurns.at(-1)!;
     yield { type: "turn_start", agentId, loopId, ...turnCtx, resumed: true };
     try {
-      // Calls run in order, one group at a time, and store their results in call order, so of the
-      // calls without a result only the first and the rest of its stored parallel group can have
-      // been running when the run stopped. A server tool that needs no approval may have had its
-      // effect; it runs again only when marked safe. A resumed loop runs its calls one by one.
-      const [first] = pending;
-      const startedGroup = first ? parallelGroupOf(toolCallBlocks, first) : [];
-      for (const call of startedGroup.filter((block) => pending.includes(block))) {
-        const tool = toolSnapshot.toolMap.get(call.name);
-        if (tool?.kind !== "server" || tool.def.needsApproval || tool.def.replay === "safe") continue;
-        pending.splice(pending.indexOf(call), 1);
-        const issue = toolExecutionIssue("not_returned", NOT_RETURNED_TOOL_RESULT, call);
-        await appendErrorResult(call.id, call.name, issue.message, "not_returned");
-        updateAggregateToolCall(call.id, { result: issue.message, isError: true });
-        recordIssue(issue, turnIssues);
-        yield issueEvent(issue, turnCtx);
-      }
-      for (const tc of pending) {
-        if (signal.aborted) break;
-        yield* executeToolCall(tc, toolSnapshot, turnCtx, updateAggregateToolCall, turnIssues);
-      }
-    } catch (error) {
-      // An abort while a resumed call runs still closes the turn.
-      if (signal.aborted) {
-        syncResumedIssues();
-        yield { type: "turn_end", agentId, loopId, ...turnCtx, message: assistantMessage };
-      }
-      throw error;
+      return yield* runCalls(pending.map(call => [call]), snapshot, turnCtx, aggregate, issues, { uncertain, terminal }, stopReason === "max_tokens");
+    } finally {
+      if (issues.issues.length) turn.issues = issues.issues;
+      yield { type: "turn_end", agentId, loopId, ...turnCtx, message };
     }
-    syncResumedIssues();
-    yield { type: "turn_end", agentId, loopId, ...turnCtx, message: assistantMessage };
   }
 
   async function* run(): AsyncGenerator<OutboundEvent> {
@@ -1489,14 +1432,15 @@ export const nessi = (options: NessiOptions): NessiLoop => {
       if (input !== undefined) {
         await store.append(normalizeInput(input));
       } else {
-        const resumeCtx = { turnId: createTurnId(loopId, eventTurnIndex, "resume"), turnIndex: eventTurnIndex };
-        let emittedResumeTurn = false;
-        for await (const event of resumePendingToolCalls(resumeCtx)) {
-          emittedResumeTurn = true;
-          yield event;
+        const resumeCtx = { turnId: createTurnId(attemptId, eventTurnIndex, "resume"), turnIndex: eventTurnIndex };
+        const entries = await store.load();
+        consecutiveMalformedTurns = trailingMalformedTurns(entries);
+        const terminal = yield* resumePendingToolCalls(entries, resumeCtx);
+        if (loopTurns.length) eventTurnIndex++;
+        if (terminal && !signal.aborted) {
+          yield loopEndEvent("stop");
+          return;
         }
-        if (emittedResumeTurn) eventTurnIndex++;
-        consecutiveMalformedTurns = resumedMalformedTurns;
         if (signal.aborted) {
           yield loopEndEvent("aborted");
           return;
@@ -1576,7 +1520,7 @@ export const nessi = (options: NessiOptions): NessiLoop => {
           }
         }
 
-        const turnCtx = { turnId: createTurnId(loopId, eventTurnIndex), turnIndex: eventTurnIndex };
+        const turnCtx = { turnId: createTurnId(attemptId, eventTurnIndex), turnIndex: eventTurnIndex };
         eventTurnIndex++;
         yield { type: "turn_start", agentId, loopId, ...turnCtx };
 
@@ -1794,10 +1738,23 @@ export const nessi = (options: NessiOptions): NessiLoop => {
         }));
         // Calls of a response cut off at the output limit never run (see cutOff below). The stored
         // calls of a parallel group say so, for a resume after a crash.
-        const callGroups = stopReason === "max_tokens" ? [] : groupToolCalls(toolCalls, toolSnapshot.toolMap);
-        const parallelCallIds = new Set(callGroups.filter((group) => group.length > 1).flat().map((call) => call.id));
-        const storedBlocks = assistantBlocks.map((block) =>
-          block.type === "tool_call" && parallelCallIds.has(block.id) ? { ...block, parallel: true as const } : block);
+        const callGroups = groupToolCalls(toolCalls, toolSnapshot.toolMap);
+        const parallelCallIds = new Set(callGroups.filter(group => group.length > 1).flat().map(call => call.id));
+        const storedBlocks = assistantBlocks.map(block => {
+          if (block.type !== "tool_call") return block;
+          const tool = toolSnapshot.toolMap.get(block.name);
+          if (!tool) return block;
+          const replay = tool.def.replay ?? "unsafe";
+          const stored: ToolCallBlock = {
+            ...block,
+            ...(parallelCallIds.has(block.id) ? { parallel: true } : {}),
+            ...(tool.def.terminal ? { terminal: true } : {}),
+            ...(tool.def.needsApproval ? { needsApproval: true } : {}),
+            ...(tool.kind === "server" ? { replay } : {}),
+            ...(tool.kind === "server" && replay === "unsafe" && store.markToolStarted ? { started: false } : {}),
+          };
+          return stored;
+        });
         const assistantMessage = buildAssistantMessageFromContent(
           provider.model,
           [...storedBlocks, ...malformedCalls.map(({ call }) => call)],
@@ -1819,16 +1776,7 @@ export const nessi = (options: NessiOptions): NessiLoop => {
           turnIssues.issues,
           turnIssues.toolIssues,
         );
-        // Storing and charging are attempted independently; the first failure then ends the loop.
-        let storeFailed = false;
-        let storeError: unknown;
-        try {
-          await store.append(assistantMessage);
-        } catch (error) {
-          storeFailed = true;
-          storeError = error;
-        }
-        if (storeFailed) throw storeError;
+        await store.append(assistantMessage);
         for (const { call, result } of malformedCalls) await appendErrorResult(call.id, call.name, result, "malformed_tool_call");
 
         // The provider stopped the answer itself (content filter, safety, malformed call): its
@@ -1867,57 +1815,14 @@ export const nessi = (options: NessiOptions): NessiLoop => {
           return;
         }
 
-        const aggregateToolCallMap = new Map(aggregateToolCalls.map((toolCall) => [toolCall.callId, toolCall]));
-        const updateAggregateToolCall = (callId: string, patch: Partial<LoopToolCallAggregate>) => {
-          const aggregateToolCall = aggregateToolCallMap.get(callId);
-          if (aggregateToolCall) Object.assign(aggregateToolCall, patch);
-        };
-
-        /** Answers calls that will not run, without execution events. */
-        async function* skipToolCalls(calls: ToolCallBlock[], text: string): AsyncGenerator<OutboundEvent> {
-          for (const tc of calls) {
-            const issue = toolExecutionIssue("not_run", text, tc);
-            await appendErrorResult(tc.id, tc.name, text, "not_run");
-            updateAggregateToolCall(tc.id, { result: text, isError: true });
-            recordIssue(issue, turnIssues);
-            yield issueEvent(issue, turnCtx);
-          }
-        }
-
-        if (cutOff) yield* skipToolCalls(toolCalls, CUT_OFF_TOOL_RESULT);
-
-        let terminalToolCompleted = false;
+        let terminalToolCompleted: boolean;
         try {
-          let position = 0;
-          for (const group of callGroups) {
-            position += group.length;
-            if (group.length > 1) {
-              yield* executeParallelToolCalls(group, toolSnapshot, turnCtx, updateAggregateToolCall, turnIssues);
-              continue;
-            }
-            const tc = group[0]!;
-            yield* executeToolCall(tc, toolSnapshot, turnCtx, updateAggregateToolCall, turnIssues);
-            const aggregateToolCall = aggregateToolCallMap.get(tc.id);
-            const isTerminalTool = Boolean(
-              (toolSnapshot.toolMap.get(tc.name)?.def as { terminal?: boolean } | undefined)?.terminal,
-            );
-            if (isTerminalTool && aggregateToolCall && !aggregateToolCall.isError) {
-              terminalToolCompleted = true;
-              // The calls after a terminal tool never run; their results keep a resume from running them.
-              yield* skipToolCalls(toolCalls.slice(position), AFTER_TERMINAL_TOOL_RESULT);
-              break;
-            }
-          }
+          terminalToolCompleted = yield* runCalls(callGroups, toolSnapshot, turnCtx, aggregateToolCalls, turnIssues, undefined, cutOff);
         } catch (error) {
-          // The turn is already stored and counted; an abort during its tools only closes it.
-          if (signal.aborted) {
-            const recordedTurn = loopTurns[loopTurns.length - 1];
-            if (recordedTurn?.message === assistantMessage) {
-              recordedTurn.issues = turnIssues.issues.map((issue) => ({ ...issue }));
-              recordedTurn.toolIssues = turnIssues.toolIssues.map((issue) => ({ ...issue }));
-            }
-            yield { type: "turn_end", agentId, loopId, ...turnCtx, message: assistantMessage };
-          }
+          const recordedTurn = loopTurns.at(-1)!;
+          recordedTurn.issues = turnIssues.issues;
+          recordedTurn.toolIssues = turnIssues.toolIssues;
+          yield { type: "turn_end", agentId, loopId, ...turnCtx, message: assistantMessage };
           throw error;
         }
 
@@ -2014,6 +1919,7 @@ export const nessi = (options: NessiOptions): NessiLoop => {
           return generator.return(value as OutboundEvent);
         },
         async throw(error?: unknown) {
+          abortController.abort();
           detachExternalSignal();
           return generator.throw(error);
         },

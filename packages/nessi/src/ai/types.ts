@@ -35,6 +35,11 @@ export type ToolCallBlock = {
    * resumed loop knows which calls may have been running. Not sent to providers.
    */
   parallel?: true;
+  /** Recovery facts on stored calls only. A missing started flag means the store cannot prove a start. */
+  replay?: "safe" | "unsafe";
+  started?: boolean;
+  needsApproval?: true;
+  terminal?: true;
 };
 
 export type AssistantContentBlock = TextBlock | ThinkingBlock | ToolCallBlock;

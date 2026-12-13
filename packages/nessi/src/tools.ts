@@ -15,6 +15,8 @@ export const defineTool = <TInput extends z.ZodType, TOutput extends z.ZodType =
   inputSchema: TInput;
   outputSchema?: TOutput;
   needsApproval?: boolean;
+  /** A successful result ends this response and skips the remaining calls. */
+  terminal?: boolean;
   timeoutMs?: number | false;
   replay?: "safe" | "unsafe";
   concurrency?: "parallel" | "serial";
