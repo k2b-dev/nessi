@@ -361,7 +361,6 @@ export type OpenAICompat = {
   toolCallIdPolicy?: "passthrough" | "strict9";
   supportsUsageInStreaming?: boolean;
   requiresToolResultName?: boolean;
-  requiresAssistantAfterToolResult?: boolean;
   /**
    * Defaults to details, then reasoning/reasoning_content. "text" prefers the text fields; "none" disables
    * thinking. "content_chunks" replays the endpoint's own reasoning as typed `thinking` chunks in

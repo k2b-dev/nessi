@@ -1,3 +1,4 @@
+import type { Usage } from "../types.js";
 import { safeJsonParse } from "./json.js";
 
 const parseErrorMessage = (rawText: string) => {
@@ -188,6 +189,8 @@ export const normalizeConnectionError = (label: string, error: unknown) => {
 };
 
 export type ProviderErrorDetails = {
+  /** Last usage snapshot received before failure, if any. */
+  usage?: Usage;
   /**
    * `timeout` when a provider deadline ended the request, `invalid_request` when the request could
    * not be built locally and nothing was sent, `provider_error` otherwise.
@@ -212,6 +215,7 @@ export type ProviderErrorDetails = {
  */
 export class ProviderError extends Error implements ProviderErrorDetails {
   override readonly name = "ProviderError";
+  readonly usage?: Usage;
   readonly kind: ProviderErrorDetails["kind"];
   readonly retryable: boolean;
   readonly status?: number;
@@ -224,6 +228,7 @@ export class ProviderError extends Error implements ProviderErrorDetails {
   constructor(message: string, details: ProviderErrorDetails, options?: { cause?: unknown }) {
     super(message, options);
     this.kind = details.kind;
+    if (details.usage) this.usage = details.usage;
     this.retryable = details.retryable;
     if (details.status !== undefined) this.status = details.status;
     if (details.code !== undefined) this.code = details.code;

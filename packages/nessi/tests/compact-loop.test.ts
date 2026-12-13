@@ -153,3 +153,27 @@ describe("compact loop", () => {
   });
 
 });
+
+it("cancels a compaction abandoned on start and observes its rejection", async () => {
+  let signal: AbortSignal | undefined;
+  const operation = Promise.withResolvers<void>();
+  const loop = compact({ provider, store: memoryStore(), compact: ctx => {
+    signal = ctx.signal;
+    return operation.promise;
+  } });
+  for await (const event of loop) if (event.type === "compaction_start") break;
+  expect(signal?.aborted).toBe(true);
+  operation.reject(new Error("late rejection"));
+  await Bun.sleep(0);
+});
+
+it.each(["error", "interrupted", "max_tokens", "tool_use"] as const)("keeps history on an incomplete %s summary", async stopReason => {
+  const store = memoryStore();
+  await store.append(userMessage("original"));
+  const events = await collectEvents(compact({
+    provider, store,
+    compact: ctx => ctx.store.append({ role: "assistant", content: [{ type: "text", text: "partial" }], stopReason }, { kind: "summary" }),
+  }));
+  expect(events.at(-1)).toMatchObject({ reason: "error", result: { applied: false } });
+  expect((await store.load()).map(entry => entry.message)).toEqual([userMessage("original")]);
+});

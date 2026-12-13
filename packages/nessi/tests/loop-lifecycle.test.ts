@@ -605,3 +605,12 @@ describe("nessi loop lifecycle", () => {
     expect(end.aggregate.turns[0]?.issues?.some((issue) => issue.kind === "tool_execution_error")).toBe(true);
   });
 });
+
+it("reports synchronous routine compaction failures and continues with the original history", async () => {
+  const events = await collect(nessi({
+    provider: mockProvider([{ type: "text", delta: "ok" }]), store: memoryStore(), input: "go", systemPrompt: "",
+    compact: () => { throw new Error("sync failure"); },
+  }));
+  expect(events.find(event => event.type === "issue")).toMatchObject({ issue: { message: "Compaction failed: sync failure" } });
+  expect(events.at(-1)).toMatchObject({ reason: "stop" });
+});

@@ -1,7 +1,7 @@
 import { afterEach, expect, it } from "bun:test";
 import { z } from "zod";
 import { defineTool, memoryStore, nessi } from "../../../src/index.js";
-import { complete } from "../../../src/ai/index.js";
+import { complete, openAICompatible } from "../../../src/ai/index.js";
 import { endpoint } from "../helpers/endpoints.js";
 import { stubFetch, textResponse } from "../helpers/fixtures.js";
 
@@ -66,4 +66,32 @@ it("bounds argument accumulation even across individually valid records", async 
 it.each(["stop", "end", "tool_calls", null])("accepts a complete call ending with %s and DONE", async reason => {
   stream(frame({ tool_calls: [call(0, "a", "save", "{}")] }, reason));
   expect(await run()).toMatchObject({ effects: 1 });
+});
+
+it.each(["openrouter", "hetzner"] as const)("sends the documented %s request and counts its footer once", async name => {
+  const router = name === "openrouter";
+  const baseURL = router ? "https://openrouter.ai/api/v1" : "https://inference.hetzner.com/v1";
+  const gateway = router ? provider : openAICompatible({
+    name, baseURL, model: "test",
+    compat: { maxTokensField: "max_tokens", structuredOutput: "response_format" },
+  });
+  const requests: { url: string; body: Record<string, unknown> }[] = [];
+  stubFetch((url, options) => {
+    requests.push({ url: String(url), body: JSON.parse(String(options?.body)) });
+    const footer = router ? { ...frame({}, "stop"), usage } : { choices: [], usage };
+    const records = [frame({ content: '{"ok":true}' }, "stop"), footer];
+    return textResponse(records.map(record => `data: ${JSON.stringify(record)}\n\n`).join("") + "data: [DONE]\n\n", "text/event-stream");
+  });
+  const result = await nessi.structured({
+    provider: gateway, input: "go", output: z.object({ ok: z.boolean() }), maxOutputTokens: 256, reasoningEffort: "low",
+  });
+  expect(requests).toMatchObject([{
+    url: baseURL + "/chat/completions",
+    body: {
+      max_tokens: 256, stream: true, response_format: { type: "json_schema" },
+      ...(router ? { reasoning: { effort: "low" } } : { reasoning_effort: "low" }),
+    },
+  }]);
+  expect(requests[0]?.body).not.toHaveProperty("max_completion_tokens");
+  expect(result).toMatchObject({ output: { ok: true }, usage: { total: 14 }, structuredMeta: { mode: "native" } });
 });

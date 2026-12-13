@@ -261,8 +261,6 @@ describe("nessi.structured", () => {
     expect(caught).toMatchObject({ code: "truncated", details: { attempts: 2, aggregate: { usage: { total: 4 } } } });
   });
 
-  for (const [stopReason, code] of [["max_tokens", "truncated"], ["interrupted", "provider_stopped"], ["aborted", "aborted"]] as const) {
-  }
 
   it("reports the generation time of a failed request", async () => {
     const originalNow = Date.now;
@@ -336,4 +334,16 @@ describe("nessi.structured", () => {
     expect(requests[0]?.responseFormat).toBeUndefined();
   });
 
+});
+
+it("keeps the last usage snapshot when an attempt fails mid-stream", async () => {
+  const provider = mockProvider([
+    { type: "usage", usage: { input: 10, output: 1, total: 11 } },
+    { type: "usage", usage: { input: 10, output: 4, total: 14 } },
+    { type: "error", error: "lost connection", retryable: true },
+  ]);
+  const caught = await nessi.structured({ provider, input: "go", output: z.object({}) }).catch((error: unknown) => error);
+  expect(caught).toMatchObject({ code: "loop_failed", details: {
+    aggregate: { usage: { total: 14 } }, cause: { retryable: true, usage: { total: 14 } },
+  } });
 });

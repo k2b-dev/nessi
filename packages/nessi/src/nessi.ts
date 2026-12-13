@@ -14,6 +14,7 @@ import type {
   Usage,
   UserMessage,
 } from "./types.js";
+import { runCompaction } from "./compact.js";
 import { createLoopEvents } from "./loop-events.js";
 import { createActions } from "./actions.js";
 import { createToolRunner, createToolSnapshot, planToolCalls, type ToolSnapshot } from "./tool-calls.js";
@@ -155,15 +156,6 @@ export const nessi = (options: NessiOptions): NessiLoop => {
     return applied;
   }
 
-  async function* runCompaction(operation: Promise<void>): AsyncGenerator<OutboundEvent> {
-    yield { type: "compaction_start", agentId, loopId };
-    try {
-      await operation;
-    } finally {
-      yield { type: "compaction_end", agentId, loopId };
-    }
-  }
-
   const { runCalls, resumePendingToolCalls } = createToolRunner(
     log, store, signal, actions, resolveToolSnapshot, maxParallelToolCalls,
   );
@@ -252,31 +244,18 @@ export const nessi = (options: NessiOptions): NessiLoop => {
         if (compact && !compactionRetried) {
           const fillRatio = computeFillRatio(messages);
           const shouldForce = typeof fillRatio === "number" && fillRatio >= 0.85;
-          const compaction = compact({
-            entries,
-            store,
-            provider,
-            usage: lastUsage,
-            force: shouldForce,
-            fillRatio,
-            signal,
-            reasoningEffort,
-            extraBody,
-          });
-          if (compaction) {
-            // Routine compaction is best effort: report a failure and continue with the current history.
-            try {
-              yield* runCompaction(compaction);
-            } catch (error) {
-              if (signal.aborted) throw error;
-              const issue: NessiIssue = {
-                kind: "runtime_error",
-                message: `Compaction failed: ${toErrorMessage(error)}`,
-                retryable: false,
-              };
-              recordIssue(issue);
-              yield issueEvent(issue);
-            }
+          let reload = true;
+          try {
+            reload = yield* runCompaction(compact, {
+              entries, store, provider, usage: lastUsage, force: shouldForce, fillRatio, signal, reasoningEffort, extraBody,
+            }, { agentId, loopId });
+          } catch (error) {
+            if (signal.aborted) throw error;
+            const issue = runtimeIssue(new Error(`Compaction failed: ${toErrorMessage(error)}`));
+            recordIssue(issue);
+            yield issueEvent(issue);
+          }
+          if (reload) {
             entries = await store.load();
             messages = prepareProviderMessages(entries);
           }
@@ -298,19 +277,10 @@ export const nessi = (options: NessiOptions): NessiLoop => {
             const fillRatio = typeof overflowRatio === "number"
               ? Math.max(estimatedFillRatio ?? 0, overflowRatio)
               : estimatedFillRatio;
-            const compaction = compact({
-              entries,
-              store,
-              provider,
-              usage: lastUsage,
-              force: true,
-              fillRatio,
-              signal,
-              reasoningEffort,
-              extraBody,
-            });
-            if (compaction) {
-              yield* runCompaction(compaction);
+            const applied = yield* runCompaction(compact, {
+              entries, store, provider, usage: lastUsage, force: true, fillRatio, signal, reasoningEffort, extraBody,
+            }, { agentId, loopId });
+            if (applied) {
               compactionRetried = true;
               continue;
             }
