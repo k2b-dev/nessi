@@ -138,7 +138,7 @@ Event meanings:
 
 - `block_start`: a normalized assistant content block started. `kind` is `text`, `thinking`, or `tool_call`.
 - `block_delta`: incremental text for the current block. Track `block_start.kind` by `blockId` before printing deltas.
-- `block_end`: final structured assistant content block. Executable provider tool calls appear here as `block.type === "tool_call"`.
+- `block_end`: final structured assistant content block. Completed provider tool blocks appear here as `block.type === "tool_call"`.
 - `tool_args_delta`: provisional argument text (`callId`, `name`, `delta`), emitted only with `toolArgsPreview: true`. Display only; it never opens a block or makes a call executable.
 - `issue`: structured provider, timeout, malformed/cancelled tool-stream, tool-execution, or runtime problem.
 - `usage`: token usage, sometimes with final `finishReason`.
@@ -197,9 +197,8 @@ for await (const event of provider.stream({ messages, toolArgsPreview: true })) 
 }
 ```
 
-Previews are off by default. The OpenAI-compatible adapter emits them; an
-adapter that receives a call in one piece emits none. Each event contains one
-raw argument fragment in provider order; the accumulated text may be incomplete or invalid JSON. A
+Previews are off by default. The adapter can buffer early fragments until
+the call ID and name arrive. A fragment may contain invalid JSON. A
 preview may stop without a final block and may be followed by a
 `malformed_tool_call` or `cancelled_tool_call` issue for the same `callId`.
 Never execute a tool from a preview. Previews do not open blocks, consume block
@@ -215,7 +214,7 @@ a pending tool call, the public event is `issue` with `issue.kind` set to
 Root `nessi()` loops only execute tool calls that reached a final `tool_call`
 content block. Tool runtime events are separate:
 
-- `tool_execution_start`: Nessi started handling a final tool call. It is paired with `tool_execution_end`, including validation failures.
+- `tool_execution_start`: Nessi started handling a final tool call. A stored outcome produces `tool_execution_end`. Aborts and failed writes can leave a call open.
 - `tool_action_request`: the app must answer an approval or client-side tool request with `loop.push()`.
 - `tool_execution_end`: Nessi produced a tool result or an error result.
 - `steer_applied`: Nessi persisted a local or callback-supplied steering message and will include it in the next provider call.
@@ -270,7 +269,9 @@ the model spent on reasoning (`completion_tokens_details.reasoning_tokens`). nes
 prices in the application.
 
 A `usage` event without `finishReason` is an interim count; the final one
-carries the finish reason.
+carries the finish reason. Replace the previous count for that request.
+Sum only the last snapshot per turn. Resumed runs exclude usage from earlier
+invocations. Correlate with the opaque `turnId` within the logical `loopId`.
 
 Loop aggregates also include timing:
 
@@ -309,12 +310,10 @@ running tool. The loop then ends with `loop_end` reason `aborted`. Unfinished
 tool calls stay unanswered in the store. A later loop without `input` resumes
 calls of a completed answer, for example one waiting for approval, but never
 calls from an answer that was aborted while being generated
-(`stopReason: "interrupted"`) or cut off (`"max_tokens"`). Of the resumed calls,
-only the first and the rest of its parallel group can have been running; a
-server tool without approval runs such a call again only with `replay: "safe"`
-in `defineTool()`, otherwise it gets `reason: "not_returned"`. Those, and any call before new `input`, reach the
-provider as error results with `reason` `"not_run"` (the answer ended before its
-calls could run) or `"not_returned"` (the call may have run). A `compact` function receives the loop signal as `ctx.signal`.
+(`stopReason: "interrupted"`) or cut off (`"max_tokens"`). See [recovery and approvals](tools-and-errors.md#recovery-and-approvals)
+for the replay rules and the optional start marker. A `compact` function
+receives `ctx.signal`. Check for a complete, nonempty summary before writing
+to an external database.
 
 Use `reasoningEffort` to control reasoning: `"none"` for simple calls where reasoning would spend the output budget, or a level such as `"low"` or `"high"`. The value passes through unchanged and works on provider defaults, single calls and root loops; a call value wins. `extraBody` adds request fields Nessi does not model. Root `nessi()` accepts the same generation controls:
 

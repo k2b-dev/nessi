@@ -44,10 +44,19 @@ describe("truncateMiddle", () => {
 
   it("truncates long text keeping first and last half", () => {
     const text = "a".repeat(50) + "b".repeat(50);
-    const result = truncateMiddle(text, 20);
-    expect(result).toContain("a".repeat(10));
-    expect(result).toContain("b".repeat(10));
-    expect(result).toContain("80 characters omitted");
+    const result = truncateMiddle(text, 40);
+    expect(result.length).toBeLessThanOrEqual(40);
+    expect(result.startsWith("aaaa")).toBe(true);
+    expect(result.endsWith("bbbb")).toBe(true);
+    expect(result).toContain("characters omitted");
+  });
+
+  it("counts the marker inside the budget, even for zero and one", () => {
+    for (let limit = 0; limit < 128; limit++) {
+      const result = truncateMiddle("🌊".repeat(150), limit);
+      expect(result.length).toBeLessThanOrEqual(limit);
+      expect(new TextDecoder().decode(new TextEncoder().encode(result))).toBe(result);
+    }
   });
 
   it("returns text unchanged at exact limit", () => {

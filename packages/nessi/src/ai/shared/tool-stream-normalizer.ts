@@ -1,5 +1,5 @@
 import { ProviderError, runtimeErrorCode } from "./errors.js";
-import { safeJsonParse, stringifyJson } from "./json.js";
+import { isRecord, safeJsonParse, stringifyJson } from "./json.js";
 import type {
   AssistantBlockKind,
   AssistantContentBlock,
@@ -35,17 +35,6 @@ type OpenBlock = {
 };
 
 type BlockData = { signature?: string; redacted?: string; details?: Record<string, unknown>[] };
-
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  Boolean(value) && typeof value === "object" && !Array.isArray(value);
-
-const parseArgsText = (argsText: string) => {
-  const trimmed = argsText.trim();
-  if (!trimmed) return { ok: true as const };
-  return isRecord(safeJsonParse(trimmed))
-    ? { ok: true as const }
-    : { ok: false as const };
-};
 
 const issueMessage = (reason: ToolStreamIssueReason, tool: PendingToolCall | undefined) => {
   const label = tool?.name ? `"${tool.name}"` : "unknown tool";
@@ -279,8 +268,9 @@ export async function* normalizeProviderStream(
             break;
           }
 
-          // Adapters pass the arguments they parsed; only an object may become an executable call.
-          if ((tool && !parseArgsText(tool.argsText).ok) || !isRecord(event.args)) {
+          // Parse once, after the last fragment. Previews never supply executable arguments.
+          const args = tool?.argsText.trim() ? safeJsonParse(tool.argsText) : event.args ?? (tool ? {} : undefined);
+          if (!isRecord(args) || (event.args !== undefined && !isRecord(event.args))) {
             malformedCallIds.add(event.callId);
             pending.delete(event.callId);
             yield* emitIssue(toolIssue(
@@ -297,7 +287,7 @@ export async function* normalizeProviderStream(
             type: "tool_call",
             id: event.callId,
             name: event.name,
-            args: event.args,
+            args,
             ...(event.signature !== undefined ? { signature: event.signature } : {}),
           });
           break;

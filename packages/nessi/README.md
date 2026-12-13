@@ -4,9 +4,42 @@ Minimal agent loop and provider adapters for TypeScript.
 
 Use the package root for the managed `nessi()` loop with tools, storage, and loop metadata. Use `@k2b/nessi/ai` when an app only needs provider calls through one normalized message and stream API.
 
-`@k2b/nessi` replaces the deprecated `@valentinkolb/nessi` package. Existing
-APIs and subpaths are unchanged; replace the package scope in dependencies and
-imports.
+## Chat gateways
+
+Use `openAICompatible({ name, baseURL, model, apiKey, compat })` from
+`@k2b/nessi/ai`. Nessi appends `/chat/completions` to the base URL. Set the
+gateway and model explicitly. These examples assume a model that supports
+JSON Schema output. The tests exercise request bodies and response streams
+locally. Check the selected model's capabilities before enabling reasoning.
+
+```ts
+import { openAICompatible } from "@k2b/nessi/ai";
+
+const router = openAICompatible({
+  name: "openrouter",
+  model: process.env.OPENROUTER_MODEL!,
+  apiKey: process.env.OPENROUTER_API_KEY,
+  baseURL: "https://openrouter.ai/api/v1",
+  compat: {
+    maxTokensField: "max_tokens",
+    structuredOutput: "response_format",
+    thinkingFormat: "reasoning_details",
+    reasoningFormat: "openrouter",
+  },
+});
+
+const hetzner = openAICompatible({
+  name: "hetzner",
+  model: process.env.HETZNER_MODEL!,
+  apiKey: process.env.HETZNER_API_KEY,
+  baseURL: "https://inference.hetzner.com/v1",
+  compat: { maxTokensField: "max_tokens", structuredOutput: "response_format" },
+});
+```
+
+For a private gateway such as Cortex, use its configured Chat Completions
+base URL and model identifier. Only set compatibility options the deployment
+requires. Keep credentials on the server.
 
 ## Quick start
 
@@ -72,7 +105,7 @@ message. Usage the provider already reported counts in the aggregate. Partial co
 overflow, which is retried after compaction or ends the loop. When the provider
 itself stops an answer (`finishReason: "error"`, e.g. a content or safety
 filter), its tool calls are not executed, not even by a later resume, and the
-loop ends with `"error"`. The final `loop_end` event includes `aggregate`, which groups assistant turns, executable tool calls, tool results, validation/execution errors, malformed or cancelled tool streams, summed usage, and timing for the complete logical loop. `aggregate.timing.totalElapsedMs` is model generation plus active tool execution; approval/client-tool waits are tracked separately as `aggregate.timing.actionWaitMs`. Helper exports such as `mergeUsage()`, `cloneLoopAggregate()`, and `mergeLoopAggregates()` are available from `@k2b/nessi`.
+loop ends with `"error"`. The final `loop_end` event includes `aggregate`, which groups assistant turns, executable tool calls, tool results, validation/execution errors, malformed or cancelled tool streams, summed usage, and timing for this invocation, including interrupted requests with reported usage. `aggregate.timing.totalElapsedMs` is model generation plus active tool execution; approval/client-tool waits are tracked separately as `aggregate.timing.actionWaitMs`. Helper exports such as `mergeUsage()`, `cloneLoopAggregate()`, and `mergeLoopAggregates()` are available from `@k2b/nessi`.
 
 ## Malformed tool calls
 
@@ -102,16 +135,51 @@ lack calls or text it meant to send, so none of its calls runs. Each gets an
 error result with `reason: "not_run"` that asks for a shorter response, and the
 model gets another turn, as for malformed calls.
 
-A loop resumed without `input` runs the calls of the last response that have no
-result, one at a time. Calls run in order and store their results in call
-order, so only the first of them, and the rest of its
-[parallel group](#parallel-tool-calls), can have been running when the run
-stopped. Such a call of a server tool without `needsApproval` may already have
-had its effect: nessi answers it with `reason: "not_returned"` instead of
-running it again, unless the tool is defined with `replay: "safe"` (running it
-twice does no harm, for example a read). The calls after them never started and
-run normally. A call that needs approval runs only after the approval the
-resumed loop receives; client tools get their request again.
+## Recovery and approvals
+
+Omit `input` to continue the last assistant response. Keep one writer per
+session and persist the complete message, including call metadata. Nessi
+processes pending calls serially. A stored result closes its call. A rejected
+write stops the loop with an error even if the tool succeeded. Reload the
+store to find out whether the write committed.
+
+| Stored state | What happens on resume |
+| --- | --- |
+| The response was interrupted, failed or cut off | No calls run. The model sees `not_run`. |
+| The tool was never started | Validate it against the current definition and request any required approval. |
+| A server call may have started | Return `not_returned` unless replay was safe and is still safe. |
+| A terminal tool succeeded or its effect is uncertain | Mark later calls `not_run` and finish without another model request. |
+| A client result is missing | Request it again. The application must deduplicate client actions. |
+
+`replay` defaults to `"unsafe"`. Use `"safe"` for repeatable reads or when
+the application enforces idempotency. An approval authorizes an action.
+It cannot prove that the action has never run. Reuse an approval only for
+the same persisted request. Never derive consent from a call ID alone.
+
+With just `load` and `append`, the first missing call and its stored parallel
+group may already have started. To distinguish an unsafe call waiting for
+approval from one already running, implement the optional
+`store.markToolStarted(callId)` as `memoryStore()` does. Persist `started: false`
+when Nessi includes it in a call. Before the effect, the method must atomically
+set it to `true` on the current assistant response and reject missing or
+already started calls. Resolve only after committing. Respect the session's
+write lease and preserve concurrent updates to sibling calls. A crash between
+that write and the actual effect still leaves an uncertain outcome. Reconcile
+it with the application before repeating a non-idempotent operation.
+
+For a waiting call, pass the saved decision to the resumed loop before reading
+its events. Use the exact ID of the corresponding `tool_action_request`.
+
+```ts
+const resumed = nessi({ loopId, store, provider, tools, systemPrompt });
+resumed.push({ type: "approval_response", callId: decision.callId, approved: decision.approved });
+for await (const event of resumed) await handleEvent(event);
+```
+
+A tool with `terminal: true` runs serially. Its first successful result ends
+the response. An uncertain terminal outcome also blocks later calls. Each tool's `timeoutMs` covers the approval, execution, nested
+questions and historical projection together. Cancellation is cooperative.
+Use `ctx.signal` and check it before performing an external action.
 
 Recovery allows two retries after consecutive turns with malformed or cut-off
 calls, subject to `maxTurns`; a resumed loop counts the turns its history
@@ -310,7 +378,7 @@ Failures throw `StructuredOutputError` with a `code`: `invalid_output`,
 provider ended it with an error, a refusal, or an interruption), `aborted`,
 or `loop_failed`. Output from a response that did not end normally is never
 accepted or repaired. Failures carry `details.aggregate` with the usage and
-timing of the responses that completed.
+timing of attempts, including usage reported before a failure.
 
 `nessi.structured()` makes one provider call (plus at most one repair) and
 takes no tools; use the full `nessi()` loop for tool work.
@@ -376,14 +444,54 @@ type ToolArgsDeltaEvent = {
 
 `ToolArgsDeltaEvent` is exported from `@k2b/nessi/ai` and `@k2b/nessi`.
 Root events also carry `agentId`, `loopId`, `turnId`, and `turnIndex`.
-Fragments arrive in provider order and may contain incomplete or invalid JSON.
+A call may buffer early fragments until its ID and name arrive. Fragments can contain incomplete or invalid JSON.
 They never open a block, change block indices, or become stored messages or
 tool-call aggregates. Coalescing leaves these fragments unchanged. A preview
 may stop without a final call and be followed by a `malformed_tool_call` or
-`cancelled_tool_call` issue. Never execute from a preview; only a final
-`tool_call` block is executable. Previews are off by default, and the existing
+`cancelled_tool_call` issue. Never execute a preview or a call embedded in prose. A final
+`tool_call` block supplies arguments. Wait for a successful response finish
+and validate the arguments against the tool schema before acting. Previews are off by default, and the existing
 block and issue sequence stays unchanged. `complete()` ignores previews;
 `nessi.structured()` does not enable them.
+
+## Upgrading from 1.3.x
+
+- Keep `loopId` for logical correlation. Treat `turnId` as opaque and unique
+  per attempt, even after a restart. A provider can reuse a call ID in a
+  later turn. Buffered responses expire at the end of the current turn.
+- `usage` events are cumulative snapshots within a request. Keep the last
+  snapshot per turn, including on failure. Sum across requests. A final
+  gateway footer now produces one terminal event. `loop_end.aggregate.usage`
+  and timing cover this invocation. Resuming excludes historical tokens,
+  even when the resumed message itself carries its original usage.
+- Keep the new call fields in storage. Older messages lack start evidence.
+  A legacy server call uses its current replay policy. A saved approval alone
+  no longer restarts a possibly executed unsafe call. Check pending actions
+  before upgrading. Stores with only `load` and `append` remain supported.
+- Live approval waits now use part of the tool's `timeoutMs`. Allocate time
+  for both the decision and the action, or pause and resume with a durable
+  store that records starts.
+- An unknown finish reason, a filter or a network failure prevents tool
+  execution. Repeated IDs within a response are ambiguous and fail the run.
+  Stream records and total tool argument text per response each have an
+  limit of 8,388,608 characters. A valid final call still works with `stop` or
+  `[DONE]` alone.
+- `maxTurns` applies per prompt. Steering starts a fresh prompt budget.
+  `maxToolResultChars` now includes the omission marker. Truncation affects
+  only the provider context. The store retains the full result.
+- Remove the unused `compat.requiresAssistantAfterToolResult` option.
+  `nessi.structured()` takes an output schema and no tools.
+
+## Compaction
+
+Return `null` to skip, or return the promise that writes the summary. Pass
+`ctx.signal` to the summarizer. Check for `finishReason === "stop"` and
+nonempty summary text before replacing history. The supplied
+`ctx.store.append(message, { kind: "summary", seq })` rejects empty and
+incomplete summaries. If your application writes directly to a database,
+enforce those checks there. Honor cancellation in the callback. A draining
+loop waits for the operation to settle before reporting its end. Routine failures emit an issue and keep the
+current history. Overflow permits one forced compaction and retry.
 
 ## Provider timeouts
 
@@ -409,7 +517,7 @@ pass a request `signal` (for example `AbortSignal.timeout(ms)`).
 (`"provider_error"`, `"timeout"`, or `"invalid_request"` for a request nessi
 could not build and never sent), `retryable`, and, when known, `status`,
 `code`, `retryAfterMs`, `contextOverflow`, `overflowRatio`, and the timeout
-`scope`. Streaming `provider_error` issues carry the same `status`, `code`, and
+`scope`. The last available usage snapshot is in `error.usage`. Streaming `provider_error` issues carry the same `status`, `code`, and
 `retryAfterMs`. Nessi never retries; a caller abort throws the signal's reason.
 
 ### Transport report

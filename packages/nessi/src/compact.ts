@@ -1,10 +1,51 @@
 import type {
   CompactEvent,
+  CompactFn,
+  CompactContext,
   CompactLoop,
   CompactOptions,
   CompactResult,
 } from "./types.js";
 import { createLoopId, followAbortSignal, zeroUsage, toErrorMessage } from "./utils.js";
+
+/** Manual, routine and overflow compactions share cancellation and summary checks. */
+export async function* runCompaction(
+  compact: CompactFn, context: CompactContext & { signal: AbortSignal },
+  fields: { agentId: string; loopId: string },
+): AsyncGenerator<Extract<CompactEvent, { type: "compaction_start" | "compaction_end" }>, boolean> {
+  const { store, signal } = context;
+  signal.throwIfAborted();
+  const operation = compact({
+    ...context,
+    store: {
+      load: () => store.load(),
+      async append(message, options) {
+        signal.throwIfAborted();
+        if (options?.kind === "summary") {
+          const complete = message.role === "user" || (message.role === "assistant"
+            && (!message.stopReason || message.stopReason === "stop")
+            && !message.content.some(block => block.type === "tool_call"));
+          if (!complete || !message.content.some(part =>
+            typeof part === "string" ? part.trim() : part.type === "text" && part.text.trim())) {
+            throw new Error("Cannot compact history with an empty or unfinished summary.");
+          }
+        }
+        await store.append(message, options);
+      },
+    },
+  });
+  if (!operation) return false;
+
+  // Observe a rejection even if the caller breaks on compaction_start.
+  // An application may already be committing a checkpoint. Do not report loop_end
+  // until that operation settles, even when cancellation arrives in the meantime.
+  const settled = operation.then(() => ({ ok: true as const }), (error: unknown) => ({ ok: false as const, error }));
+  yield { type: "compaction_start", ...fields };
+  const result = await settled;
+  yield { type: "compaction_end", ...fields };
+  if (!result.ok) throw result.error;
+  return true;
+}
 
 /**
  * Run compaction as a loop-style operation whose events consumers iterate.
@@ -66,25 +107,10 @@ export const compact = (options: CompactOptions): CompactLoop => {
         return;
       }
 
-      const operation = compactFn({
-        entries,
-        store,
-        provider,
-        usage,
-        force,
-        signal,
-      });
-
-      if (!operation) {
+      const applied = yield* runCompaction(compactFn, { entries, store, provider, usage, force, signal }, eventFields);
+      if (!applied) {
         yield { type: "loop_end", ...eventFields, reason: "stop", result: mkResult(false, entriesBefore, entriesBefore) };
         return;
-      }
-
-      yield { type: "compaction_start", ...eventFields };
-      try {
-        await operation;
-      } finally {
-        yield { type: "compaction_end", ...eventFields };
       }
 
       const entriesAfter = (await store.load()).length;
@@ -121,10 +147,12 @@ export const compact = (options: CompactOptions): CompactLoop => {
           return generator.next();
         },
         async return(value?: CompactEvent) {
+          abortController.abort();
           detachExternalSignal();
           return generator.return(value as CompactEvent);
         },
         async throw(err?: unknown) {
+          abortController.abort();
           detachExternalSignal();
           return generator.throw(err);
         },

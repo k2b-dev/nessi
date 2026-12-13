@@ -198,9 +198,14 @@ provider with the same `name`.
 | --- | --- | --- |
 | OpenAI | `https://api.openai.com/v1` | `maxTokensField: "max_completion_tokens"`, `structuredOutput: "response_format"`, `thinkingFormat: "none"` |
 | OpenRouter | `https://openrouter.ai/api/v1` | `thinkingFormat: "reasoning_details"`, `reasoningFormat: "openrouter"`, `maxTokensField: "max_tokens"`, `structuredOutput: "response_format"`; optional `HTTP-Referer` and `X-Title` via `headers` |
+| Hetzner | `https://inference.hetzner.com/v1` | `maxTokensField: "max_tokens"`, `structuredOutput: "response_format"` for compatible models |
 | Mistral | `https://api.mistral.ai/v1` | as in the example: 9-character tool call IDs, tool results with `name`, reasoning as typed `thinking` chunks, no `stream_options` |
 | vLLM, Scaleway | e.g. `http://localhost:8000/v1` | `structuredOutput: "vllm_structured_outputs"` (guided decoding, not strict), `maxTokensField: "max_tokens"`, `thinkingFormat: "text"` |
 | Gemini | `https://generativelanguage.googleapis.com/v1beta/openai` | `toolCallSignatures: "google"` (keeps each tool call's thought signature and sends it back, as Gemini 3 requires), `maxTokensField: "max_tokens"`, `structuredOutput: "response_format"` |
+
+Use the configured base URL and model for a private Cortex deployment.
+Verify the model supports each selected feature. The adapter appends
+`/chat/completions` and never infers settings from the URL.
 
 Other Chat Completions endpoints work the same way, for example Ollama's
 `/v1`. Responses may carry `content` as a string or as typed `text` and

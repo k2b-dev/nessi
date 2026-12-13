@@ -4,8 +4,13 @@
 
 # nessi
 
-Minimal agent stack: provider adapters and an event-driven loop, published as
-`@k2b/nessi`.
+A small TypeScript agent loop with one OpenAI-compatible Chat Completions
+adapter. Applications own persistence, permissions, and retries. Nessi streams
+the response, validates calls, executes tools, and resumes pending work.
+
+See the [gateway examples](packages/nessi/README.md#chat-gateways) and
+[upgrade notes](packages/nessi/README.md#upgrading-from-13x) before resuming
+existing sessions.
 
 `@k2b/nessi` replaces the deprecated `@valentinkolb/nessi` package; migrate
 dependencies and imports by replacing the scope.
@@ -34,6 +39,10 @@ const provider = openAICompatible({
   model: "openai/gpt-4.1-mini",
   baseURL: "https://openrouter.ai/api/v1",
   apiKey: process.env.OPENROUTER_API_KEY,
+  compat: {
+    maxTokensField: "max_tokens", structuredOutput: "response_format",
+    thinkingFormat: "reasoning_details", reasoningFormat: "openrouter",
+  },
 });
 
 const loop = nessi({

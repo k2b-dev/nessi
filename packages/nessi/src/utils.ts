@@ -46,15 +46,23 @@ export const estimateTokens = (messages: Message[]): number => estimateContextTo
 
 /** Truncate text keeping first half and last half with omission notice. */
 export const truncateMiddle = (text: string, maxChars: number): string => {
-  if (text.length <= maxChars) return text;
-  const half = Math.floor(maxChars / 2);
-  const omitted = text.length - 2 * half;
-  return `${text.slice(0, half)}\n[... ${omitted} characters omitted ...]\n${text.slice(-half)}`;
-}
+  const limit = Math.max(0, Math.floor(maxChars));
+  if (text.length <= limit) return text;
+  if (!limit) return "";
+  const notice = (omitted: number) => `[${omitted} characters omitted]`;
+  const detailed = notice(text.length).length < limit;
+  const keep = limit - (detailed ? notice(text.length).length : 1);
+  let head = Math.ceil(keep / 2);
+  let tail = text.length - Math.floor(keep / 2);
+  // Keep each UTF-16 surrogate pair together at both cuts.
+  if (/[\uD800-\uDBFF]/.test(text.charAt(head - 1))) head--;
+  if (/[\uDC00-\uDFFF]/.test(text.charAt(tail))) tail++;
+  return text.slice(0, head) + (detailed ? notice(tail - head) : "…") + text.slice(tail);
+};
 
 const stringifyResult = (value: unknown): string => {
   if (typeof value === "string") return value;
-  try { return JSON.stringify(value); }
+  try { return JSON.stringify(value) ?? String(value); }
   catch { return String(value); }
 }
 

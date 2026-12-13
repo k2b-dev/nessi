@@ -7,9 +7,8 @@ description: "Build applications with the @k2b/nessi TypeScript library. Use for
 
 Use this skill to help someone build software on top of `@k2b/nessi`. Keep the focus on the public consumer API. Do not drift into repository-maintainer work unless the user explicitly asks to change nessi itself.
 
-`@k2b/nessi` replaces the deprecated `@valentinkolb/nessi` package. The API and
-subpaths are unchanged; migrate dependencies and imports by replacing the
-scope.
+`@k2b/nessi` replaces the deprecated `@valentinkolb/nessi` package. Check the installed version and review the package migration notes before
+upgrading persisted sessions.
 
 ## First move
 
@@ -18,7 +17,7 @@ scope.
 3. Decide whether the user needs only the provider layer or the full agent loop:
    - Use `@k2b/nessi/ai` for provider calls, streaming, message normalization, tool-call extraction, and usage data.
    - For audio transcription, use `openAICompatibleTranscription()` from `/ai` and read `references/providers.md`. It returns a separate `TranscriptionProvider` with `transcribe()`. For live transcription while the user speaks, use `vllmRealtimeTranscription()` and its `stream()`. For typed routing or triage decisions, use `systemOneDecision()` or `cloudflareDecision()` and `decide()`.
-   - Use `nessi.structured()` from the package root when the user wants a schema-valid typed task result, optionally with bounded server tools.
+   - Use `nessi.structured()` from the package root when the user wants a schema-valid typed task result, without tools.
    - Use the `@k2b/nessi` root exports when the user wants an agent loop that executes tools, stores conversation history, handles approvals, or compacts context.
 4. Produce working TypeScript that matches the current public API:
    - Root agent APIs come from `@k2b/nessi`.
@@ -38,7 +37,7 @@ Read only the references needed for the task:
 ## Implementation preferences
 
 - Prefer small examples that can be pasted into a real TypeScript/Bun project.
-- Keep provider configuration explicit: model string first, options second.
+- Pass a single object with `name`, `baseURL`, `model`, credentials and endpoint-specific `compat` to `openAICompatible()`.
 - Use environment variables for API keys and avoid hardcoding secrets.
 - Stream by iterating events and switching on `event.type`.
 - For root `nessi()` loops, pass an application-level `loopId` when the app already has a request/response group id; otherwise use the generated `event.loopId` that appears on every outbound event.
@@ -54,6 +53,8 @@ Read only the references needed for the task:
 - Treat `issue.kind === "malformed_tool_call"` and `issue.kind === "cancelled_tool_call"` as pre-execution stream issues. They mean no executable tool call exists for that pending provider start.
 - Treat `tool_execution_start` / `tool_execution_end` as Nessi's tool-runtime attempt boundary. `tool_action_request` is the event that asks the app for approval or client-side tool output.
 - Pass `tools` as an array for a fixed toolset or as `() => Tool[] | Promise<Tool[]>` when application state controls availability. Nessi resolves one copied snapshot per provider turn and uses it for both advertised schemas and execution; changes become visible on the next turn. Keep persistence, discovery, authorization, and cleanup in the application.
+- Persist complete calls and results. Require idempotency for `replay: "safe"`. For unsafe approvals that survive worker restarts, see `references/tools-and-errors.md` before implementing the store.
+- Treat `usage` events as snapshots per `turnId`. Each `loop_end.aggregate.usage` covers only that invocation, including any reported usage on failure.
 - Use `ctx.callId` inside server tools when execution or audit records must correlate with the provider tool call. The field is optional in the public type for compatibility but populated by normal and resumed Nessi execution.
 - Use a tool's optional `toHistoricalResult({ input, output, callId })` when full output is needed in the current loop but a smaller tool-specific representation is sufficient in later loops. Nessi persists both values and derives the historical value only once.
 - Keep the same `loopId` when resuming an originating loop so provider calls continue receiving full tool results. Different loop IDs receive persisted historical values; legacy results without one remain full.

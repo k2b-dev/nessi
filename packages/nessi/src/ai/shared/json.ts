@@ -9,14 +9,6 @@ export const safeJsonParse = <T>(input: string): T | null => {
 export const stringifyJson = (value: unknown) =>
   typeof value === "string" ? value : JSON.stringify(value);
 
-export const ensureRecord = (value: unknown): Record<string, unknown> => {
-  if (value && typeof value === "object" && !Array.isArray(value)) {
-    return value as Record<string, unknown>;
-  }
-  return {};
-};
-
-
 /**
  * Streamed tool arguments as text for the normalizer, which checks the completed text. Servers
  * that send objects instead of JSON strings keep their value; absent or empty input stays empty.

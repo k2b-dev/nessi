@@ -605,3 +605,37 @@ describe("nessi loop lifecycle", () => {
     expect(end.aggregate.turns[0]?.issues?.some((issue) => issue.kind === "tool_execution_error")).toBe(true);
   });
 });
+
+it("reports synchronous routine compaction failures and continues with the original history", async () => {
+  const events = await collect(nessi({
+    provider: mockProvider([{ type: "text", delta: "ok" }]), store: memoryStore(), input: "go", systemPrompt: "",
+    compact: () => { throw new Error("sync failure"); },
+  }));
+  expect(events.find(event => event.type === "issue")).toMatchObject({ issue: { message: "Compaction failed: sync failure" } });
+  expect(events.at(-1)).toMatchObject({ reason: "stop" });
+});
+
+it("charges approval and execution to the same timeout", async () => {
+  jest.useFakeTimers();
+  try {
+    const tool = defineTool({ name: "work", description: "work", needsApproval: true, timeoutMs: 100, inputSchema: z.object({}) })
+      .server(async () => { await new Promise(resolve => setTimeout(resolve, 60)); return true; });
+    const loop = nessi({ provider: mockProvider(toolCallTurn("work")), store: memoryStore(), input: "go", systemPrompt: "", tools: [tool], maxTurns: 1 });
+    const running = (async () => {
+      for await (const event of loop) {
+        if (event.type === "tool_action_request") {
+          jest.advanceTimersByTime(60);
+          loop.push({ type: "approval_response", callId: event.callId, approved: true });
+        }
+        if (event.type === "tool_execution_end") return event;
+      }
+    })();
+    for (let step = 0; step < 15; step++) {
+      await settle();
+      jest.advanceTimersByTime(10);
+    }
+    expect(await running).toMatchObject({ isError: true, result: 'Tool "work" timed out after 100ms.' });
+  } finally {
+    jest.useRealTimers();
+  }
+});

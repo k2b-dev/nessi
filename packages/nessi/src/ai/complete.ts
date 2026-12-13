@@ -3,7 +3,6 @@ import type {
   GenerateRequest,
   GenerateResult,
   Provider,
-  ToolCallBlock,
   Usage,
 } from "./types.js";
 import { ProviderError } from "./shared/errors.js";
@@ -13,15 +12,21 @@ import { appendAssistantContentBlock, buildAssistantMessageFromContent } from ".
  * One request as a single result: the provider's stream, collected. Failures throw a
  * `ProviderError`; a caller abort throws the signal's reason.
  */
-export const complete = async (
+export const complete = (
   /** `name`, when given, is recorded as the message's producer. */
   provider: Pick<Provider, "model" | "stream"> & { name?: string },
   request: GenerateRequest,
-): Promise<GenerateResult> => {
+): Promise<GenerateResult> => collectCompletion(provider, request);
+
+export async function collectCompletion(
+  provider: Pick<Provider, "model" | "stream"> & { name?: string },
+  request: GenerateRequest,
+  onUsage?: (usage: Usage) => void,
+): Promise<GenerateResult> {
   let usage: Usage | undefined;
   let finishReason: GenerateResult["finishReason"] | undefined;
   const content: AssistantContentBlock[] = [];
-  const toolCalls: ToolCallBlock[] = [];
+  let malformed: string | undefined;
 
   for await (const event of provider.stream(request)) {
     switch (event.type) {
@@ -31,7 +36,6 @@ export const complete = async (
       case "block_delta":
         break;
       case "block_end":
-        if (event.block.type === "tool_call") toolCalls.push(event.block);
         appendAssistantContentBlock(content, event.block);
         break;
       case "issue": {
@@ -39,30 +43,34 @@ export const complete = async (
         // A caller abort surfaces from the stream as a failed request; keep the caller's reason.
         if (issue.kind === "timeout" && issue.scope !== "tool") {
           request.signal?.throwIfAborted();
-          throw new ProviderError(issue.message, { kind: "timeout", retryable: issue.retryable, scope: issue.scope });
+          throw new ProviderError(issue.message, { usage, kind: "timeout", retryable: issue.retryable, scope: issue.scope });
         }
         if (issue.kind === "provider_error") {
           request.signal?.throwIfAborted();
           const { kind, message, notSent, ...details } = issue;
           // A request nessi could not build keeps that kind; it was never sent.
-          throw new ProviderError(message, { kind: notSent ? "invalid_request" : kind, ...details });
+          throw new ProviderError(message, { usage, kind: notSent ? "invalid_request" : kind, ...details });
         }
         // `complete()` has no recovery loop: a call that cannot run must not vanish from the answer.
         if (issue.kind === "malformed_tool_call") {
           request.signal?.throwIfAborted();
-          throw new ProviderError(issue.message, { kind: "provider_error", retryable: true, code: "malformed_tool_call" });
+          malformed ??= issue.message;
         }
         break;
       }
       case "usage":
         usage = event.usage;
+        onUsage?.(usage);
         finishReason = event.finishReason ?? finishReason;
         break;
     }
   }
 
   request.signal?.throwIfAborted();
-  finishReason ??= toolCalls.length > 0 ? "tool_use" : "stop";
+  if (malformed !== undefined) {
+    throw new ProviderError(malformed, { usage, kind: "provider_error", retryable: true, code: "malformed_tool_call" });
+  }
+  finishReason ??= content.some(block => block.type === "tool_call") ? "tool_use" : "stop";
   return {
     message: buildAssistantMessageFromContent(provider.model, content, usage, finishReason, provider.name),
     usage,

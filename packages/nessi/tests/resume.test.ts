@@ -89,7 +89,7 @@ describe("nessi resume of unresolved tool calls", () => {
       role: "assistant" as const,
       content: [
         { type: "text" as const, text: "I will run the tool." },
-        { type: "tool_call" as const, id: "call-1", name: "danger", args: { action: "wipe" } },
+        { type: "tool_call" as const, id: "call-1", name: "danger", args: { action: "wipe" }, started: false },
       ],
       stopReason: "tool_use" as const,
     },
@@ -252,8 +252,7 @@ describe("nessi resume of unresolved tool calls", () => {
 
   it("stores the calls after a terminal tool as not run, so a resume does not run them", async () => {
     const ran: string[] = [];
-    // `terminal` is not part of defineTool()'s options; nessi reads it from the definition.
-    const finish = Object.assign(defineTool({ name: "finish", description: "Finish", inputSchema: z.object({}) }), { terminal: true })
+    const finish = defineTool({ name: "finish", description: "Finish", inputSchema: z.object({}), terminal: true })
       .server(async () => { ran.push("finish"); return "done"; });
     const write = defineTool({ name: "write", description: "Write", inputSchema: z.object({ text: z.string() }) })
       .server(async ({ text }) => { ran.push(text); return "ok"; });

@@ -35,6 +35,11 @@ export type ToolCallBlock = {
    * resumed loop knows which calls may have been running. Not sent to providers.
    */
   parallel?: true;
+  /** Recovery facts on stored calls only. A missing started flag means the store cannot prove a start. */
+  replay?: "safe" | "unsafe";
+  started?: boolean;
+  needsApproval?: true;
+  terminal?: true;
 };
 
 export type AssistantContentBlock = TextBlock | ThinkingBlock | ToolCallBlock;
@@ -319,7 +324,7 @@ export type RawStreamEvent =
   | { type: "thinking"; delta: string; signature?: string; redacted?: string; details?: Record<string, unknown>[] }
   | { type: "tool_start"; callId: string; name: string }
   | { type: "tool_delta"; callId: string; argsDelta: string }
-  | { type: "tool_call"; callId: string; name: string; args: Record<string, unknown>; signature?: string }
+  | { type: "tool_call"; callId: string; name: string; args?: Record<string, unknown>; signature?: string }
   | ({ type: "tool_error" } & Omit<ToolStreamIssue, "kind">)
   | ({ type: "tool_cancel" } & Omit<ToolStreamIssue, "kind">)
   | { type: "usage"; usage: Usage; finishReason?: AssistantStopReason }
@@ -356,7 +361,6 @@ export type OpenAICompat = {
   toolCallIdPolicy?: "passthrough" | "strict9";
   supportsUsageInStreaming?: boolean;
   requiresToolResultName?: boolean;
-  requiresAssistantAfterToolResult?: boolean;
   /**
    * Defaults to details, then reasoning/reasoning_content. "text" prefers the text fields; "none" disables
    * thinking. "content_chunks" replays the endpoint's own reasoning as typed `thinking` chunks in

@@ -18,9 +18,10 @@ import type {
   StructuredMeta,
   StructuredOptions,
   StructuredResult,
+  Usage,
   UserMessage,
 } from "./types.js";
-import { complete } from "./ai/complete.js";
+import { collectCompletion } from "./ai/complete.js";
 import type { GenerateRequest, GenerateResult } from "./ai/index.js";
 
 const DEFAULT_SYSTEM_PROMPT = "You produce schema-valid structured data for the caller.";
@@ -302,12 +303,20 @@ const directStructured = async <TOutput extends z.ZodType>(
   const completeWithTiming = async (request: GenerateRequest) => {
     const requestStartedAt = Date.now();
     let result: GenerateResult;
+    let reported: Usage | undefined;
     try {
-      result = await complete(options.provider, request);
+      result = await collectCompletion(options.provider, request, usage => { reported = usage; });
     } catch (error) {
       generationMs += Math.max(0, Date.now() - requestStartedAt);
       // Provider failures surface as StructuredOutputError with the ProviderError as cause.
       const code = options.signal?.aborted ? "aborted" : "loop_failed";
+      if (reported) {
+        const finishReason = options.signal?.aborted ? "aborted" : "error";
+        attempts.push({
+          usage: reported, finishReason,
+          message: { role: "assistant", content: [], usage: reported, stopReason: finishReason },
+        });
+      }
       throw failure(toErrorMessage(error), code, { cause: error });
     }
     generationMs += Math.max(0, Date.now() - requestStartedAt);

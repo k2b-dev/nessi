@@ -9,11 +9,11 @@ debug output:
 
 - `loopId` is present on every outbound event from one logical loop.
 - `turn_end` reports each internal provider turn.
-- `block_end` with `block.type === "tool_call"` reports final executable provider tool calls.
+- `block_end` with `block.type === "tool_call"` reports a completed call block. Wait for successful stream termination and validate it before execution.
 - `tool_execution_start` / `tool_execution_end` report Nessi's tool execution attempts.
 - `tool_action_request` asks the app for approval, client-side tool output, or a custom approval inside a server tool. `needsApproval` is for server tools only; client tools run in the app, which asks for confirmation itself, and `defineTool().client()` rejects `needsApproval: true`.
 - `issue` reports provider errors, timeouts, malformed/cancelled tool streams, and tool execution failures.
-- `loop_end.aggregate` reports the complete logical loop after all internal turns.
+- `loop_end.aggregate` covers the current invocation. Keep prior runs separately across resumes.
 
 Use `loop_end.aggregate` when the app needs one user-visible response group,
 aggregate usage, loop timing, loop-level tool counts, persisted tool execution
@@ -85,6 +85,7 @@ const messages: Message[] = [
 ];
 
 const first = await complete(provider, { messages, tools });
+if (first.finishReason !== "tool_use") throw new Error("Expected a complete tool response");
 
 const toolCalls = first.message.content.filter((block) => block.type === "tool_call");
 
@@ -93,7 +94,10 @@ if (toolCalls.length > 0) {
 }
 
 for (const call of toolCalls) {
-  const result = await searchDocs(call.args);
+  if (call.name !== "search_docs" || typeof call.args.query !== "string") {
+    throw new Error("Invalid search call");
+  }
+  const result = await searchDocs({ query: call.args.query });
   messages.push({
     role: "tool_result" as const,
     callId: call.id,
@@ -166,6 +170,27 @@ calls, within `maxTurns`. Another turn resets the recovery limit. If both
 retries fail, the loop reports an issue and ends with `"error"`. Cancelled calls
 and provider-stopped responses do not trigger recovery. Provider-only `/ai`
 streams report issues without managing retries or executing tools.
+
+## Recovery and approvals
+
+Resume without `input` and pass saved answers with `loop.push()` before
+iterating. Bind decisions to the persisted request and its exact action ID.
+A call ID can repeat in a later response. Keep one writer per session.
+
+- Store the complete message and preserve recovery metadata. With only
+  `load` and `append`, the first unresolved group may have run. Unsafe
+  server calls in that group get `not_returned` even with a saved approval.
+- To resume a waiting unsafe call, persist its `started: false` flag and
+  implement `markToolStarted(callId)`. Atomically set it to true on the
+  current assistant response before execution. Reject missing or previously
+  started calls. Use a transaction or the application's existing write lease.
+- Use `replay: "safe"` only when repetition is harmless or the application
+  enforces idempotency. Both the stored and current policies must allow it.
+  Older records use the current policy when replay metadata is missing.
+- A failed result write ends the loop. Reconcile the uncertain effect before
+  retrying. A successful `terminal: true` tool skips all later calls.
+- `timeoutMs` includes approval, execution, nested waits and projection.
+  `maxTurns` resets when steering starts a new prompt.
 
 ## Parallel tool calls
 
