@@ -1,8 +1,9 @@
 import { inBandReasoning } from "../shared/in-band-reasoning.js";
 import { buildRequest, errorEnvelope, malformedRecordError, streamEndedError } from "../shared/errors.js";
 import { assertOnlySupportedFiles } from "../shared/messages.js";
-import { ensureRecord, parseJsonRecord, safeJsonParse, stringifyJson, toolArgumentsText } from "../shared/json.js";
+import { parseJsonRecord, stringifyJson, toolArgumentsText } from "../shared/json.js";
 import { resolveReasoning, withExtraBody } from "../shared/request-options.js";
+import { MAX_STREAM_RECORD_CHARS, StreamRecordTooLargeError } from "../shared/sse.js";
 import { openSSEStream } from "../shared/stream-helpers.js";
 import { normalizeProviderStream } from "../shared/tool-stream-normalizer.js";
 import { createStrictToolCallIdFactory, fallbackToolCallPrefix } from "../shared/tool-call-ids.js";
@@ -108,13 +109,18 @@ type OpenAIStreamDelta = NonNullable<NonNullable<SSEChunk["choices"]>[number]>["
 const normalizeToolCallIds = (mode: OpenAICompatibleConfig["compat"]) =>
   mode?.toolCallIdPolicy === "strict9";
 
-const mapFinishReason = (reason: string | null | undefined, hasTools: boolean): AssistantStopReason => {
-  if (reason === "tool_calls") return "tool_use";
-  if (reason === "length" || reason === "model_length") return "max_tokens";
-  // The provider stopped the answer itself (filter or gateway error); its tool calls must not run.
-  if (reason === "content_filter" || reason === "error") return "error";
-  if (hasTools) return "tool_use";
-  return "stop";
+// A repeated gateway footer must never turn a failed or incomplete answer into a success.
+const finishReason = (previous: AssistantStopReason | undefined, reason: string): AssistantStopReason => {
+  if (previous === "error") return previous;
+  switch (reason) {
+    case "stop":
+    case "end": return previous ?? "stop";
+    case "tool_calls":
+    case "function_call": return previous === "max_tokens" ? previous : "tool_use";
+    case "length":
+    case "model_length": return "max_tokens";
+    default: return "error";
+  }
 };
 
 const responseFormatName = (name: string | undefined) => {
@@ -333,7 +339,9 @@ export const openAICompatible = (config: OpenAICompatibleConfig): Provider => {
         return;
       }
 
-      type ToolBuffer = { callId: string; name: string; argsBuffer: string; started: boolean; signature?: string };
+      type ToolBuffer = { callId: string; hasId: boolean; name: string; earlyArgs: string; started: boolean; signature?: string };
+      const ids = new Set<string>();
+      let argumentChars = 0;
       const signatureOf = (toolCall: { extra_content?: GoogleExtraContent }) =>
         config.compat?.toolCallSignatures === "google" ? toolCall.extra_content?.google?.thought_signature || undefined : undefined;
       const toolBuffers = new Map<number, ToolBuffer>();
@@ -383,20 +391,22 @@ export const openAICompatible = (config: OpenAICompatibleConfig): Provider => {
         reasoningItems.clear();
         yield { type: "thinking", delta: "", details };
       };
-      const startToolCall = function* (buffer: ToolBuffer) {
-        if (buffer.started || !buffer.name.trim()) return;
+      const startToolCall = function* (buffer: ToolBuffer, force = false): Generator<RawStreamEvent> {
+        if (buffer.started || (!force && (!buffer.hasId || !buffer.name.trim()))) return;
         buffer.started = true;
-        yield { type: "tool_start" as const, callId: buffer.callId, name: buffer.name };
-        if (buffer.argsBuffer) yield { type: "tool_delta" as const, callId: buffer.callId, argsDelta: buffer.argsBuffer };
+        yield { type: "tool_start", callId: buffer.callId, name: buffer.name };
+        if (buffer.earlyArgs) {
+          yield { type: "tool_delta", callId: buffer.callId, argsDelta: buffer.earlyArgs };
+          buffer.earlyArgs = "";
+        }
       };
       const flushToolCalls = function* (): Generator<RawStreamEvent> {
         for (const buffer of pendingToolCalls) {
-          yield* startToolCall(buffer);
+          yield* startToolCall(buffer, true);
           yield {
             type: "tool_call",
             callId: buffer.callId,
             name: buffer.name,
-            args: ensureRecord(safeJsonParse(buffer.argsBuffer || "{}")),
             ...(buffer.signature !== undefined ? { signature: buffer.signature } : {}),
           };
         }
@@ -414,26 +424,31 @@ export const openAICompatible = (config: OpenAICompatibleConfig): Provider => {
         const chunk = parseJsonRecord<SSEChunk>(event.data);
         if (!chunk) {
           yield* contentSpans(contentReasoning.flush(true));
+          if (latestUsage) yield { type: "usage", usage: latestUsage };
           yield malformedRecordError(config.name);
           return;
         }
         const envelope = errorEnvelope(`${config.name} stream`, chunk);
         if (envelope) {
           yield* contentSpans(contentReasoning.flush(true));
+          const usage = usageFromChunk(chunk) ?? latestUsage;
+          if (usage) yield { type: "usage", usage };
           yield { type: "error", ...envelope };
           return;
         }
 
         const choice = chunk.choices?.[0];
         const usage = usageFromChunk(chunk);
-        if (!choice) {
-          if (usage) {
-            latestUsage = usage;
-            yield { type: "usage", usage };
-          }
-          continue;
+        if (usage) {
+          latestUsage = usage;
+          // Mid-answer snapshots survive a later disconnect. Footer usage goes on the final event.
+          if (choice && !choice.finish_reason && !latestFinishReason) yield { type: "usage", usage };
         }
-        const delta = choice.delta;
+        if (!choice) continue;
+        const delta = choice.delta ?? {};
+        if (delta.content || delta.refusal) {
+          for (const buffer of pendingToolCalls) yield* startToolCall(buffer, true);
+        }
 
         // Typed reasoning chunks carry the signature; the plain fields would only repeat their text.
         const chunkedThinking = Array.isArray(delta.content) && delta.content.some((chunk) => chunk.type === "thinking");
@@ -466,56 +481,52 @@ export const openAICompatible = (config: OpenAICompatibleConfig): Provider => {
 
         if (delta.tool_calls) {
           yield* contentSpans(contentReasoning.flush());
-          for (const toolCall of delta.tool_calls) {
-            const current = toolBuffers.get(toolCall.index);
-            // Some servers reuse one index for parallel calls; a new id starts a new call.
-            const existing = current && (!toolCall.id || toolCall.id === current.callId) ? current : undefined;
-            if (!existing) {
-              const callId = toolCall.id ?? `${idPrefix}-${toolCall.index}`;
-              const name = toolCall.function?.name ?? "";
-              const argsDelta = toolArgumentsText(toolCall.function?.arguments);
-              const signature = signatureOf(toolCall);
-              const buffer: ToolBuffer = {
-                callId,
-                name,
-                argsBuffer: argsDelta,
-                started: false,
-                ...(signature !== undefined ? { signature } : {}),
-              };
-              toolBuffers.set(toolCall.index, buffer);
+          for (const [position, toolCall] of delta.tool_calls.entries()) {
+            const index = toolCall.index ?? position;
+            const id = toolCall.id?.trim() ? toolCall.id : undefined;
+            let buffer = toolBuffers.get(index);
+            // A new id can reuse an index. The first id may arrive after the arguments.
+            if (!buffer || (id && buffer.hasId && id !== buffer.callId)) {
+              buffer = { callId: `${idPrefix}-${index}`, hasId: false, name: "", earlyArgs: "", started: false };
+              toolBuffers.set(index, buffer);
               pendingToolCalls.push(buffer);
-              yield* startToolCall(buffer);
-            } else {
-              if (toolCall.function?.name) existing.name = toolCall.function.name;
-              existing.signature = signatureOf(toolCall) ?? existing.signature;
-              const argsDelta = toolArgumentsText(toolCall.function?.arguments);
-              if (argsDelta) existing.argsBuffer += argsDelta;
-              const wasStarted = existing.started;
-              yield* startToolCall(existing);
-              if (wasStarted && argsDelta) {
-                yield { type: "tool_delta", callId: existing.callId, argsDelta };
+            }
+            if (id && !buffer.hasId) {
+              if (ids.has(id)) {
+                if (latestUsage) yield { type: "usage", usage: latestUsage };
+                yield { type: "error", error: "Duplicate tool call id in one response.", retryable: false };
+                return;
               }
+              ids.add(id);
+              buffer.callId = id;
+              buffer.hasId = true;
+            }
+            const name = toolCall.function?.name;
+            if (name && name !== buffer.name) buffer.name += name;
+            buffer.signature = signatureOf(toolCall) ?? buffer.signature;
+            const argsDelta = toolArgumentsText(toolCall.function?.arguments);
+            argumentChars += argsDelta.length;
+            if (argumentChars > MAX_STREAM_RECORD_CHARS) throw new StreamRecordTooLargeError();
+            if (buffer.started) {
+              if (argsDelta) yield { type: "tool_delta", callId: buffer.callId, argsDelta };
+            } else {
+              buffer.earlyArgs += argsDelta;
+              yield* startToolCall(buffer);
             }
           }
         }
 
-        if (choice.finish_reason === "tool_calls") {
-          yield* flushToolCalls();
-          yield* flushDeferredThinking();
-        }
-        if (choice.finish_reason) latestFinishReason = mapFinishReason(choice.finish_reason, false);
-        if (usage) {
-          latestUsage = usage;
-          yield { type: "usage", usage };
-        }
+        if (choice.finish_reason) latestFinishReason = finishReason(latestFinishReason, choice.finish_reason);
       }
 
       } catch (error) {
+        if (latestUsage) yield { type: "usage", usage: latestUsage };
         yield* contentSpans(contentReasoning.flush(true));
         throw error;
       }
       yield* contentSpans(contentReasoning.flush(refused || latestFinishReason === "max_tokens" || latestFinishReason === "error" || (!latestFinishReason && !sawDone)));
       if (!latestFinishReason && !sawDone) {
+        if (latestUsage) yield { type: "usage", usage: latestUsage };
         yield streamEndedError(config.name);
         return;
       }

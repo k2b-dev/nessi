@@ -319,7 +319,7 @@ export type RawStreamEvent =
   | { type: "thinking"; delta: string; signature?: string; redacted?: string; details?: Record<string, unknown>[] }
   | { type: "tool_start"; callId: string; name: string }
   | { type: "tool_delta"; callId: string; argsDelta: string }
-  | { type: "tool_call"; callId: string; name: string; args: Record<string, unknown>; signature?: string }
+  | { type: "tool_call"; callId: string; name: string; args?: Record<string, unknown>; signature?: string }
   | ({ type: "tool_error" } & Omit<ToolStreamIssue, "kind">)
   | ({ type: "tool_cancel" } & Omit<ToolStreamIssue, "kind">)
   | { type: "usage"; usage: Usage; finishReason?: AssistantStopReason }
