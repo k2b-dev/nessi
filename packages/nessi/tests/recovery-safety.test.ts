@@ -146,3 +146,33 @@ it("does not commit a parallel result past an unresolved earlier call on abort",
   await collect(nessi(options));
   expect((await results(store)).map(m => [m.callId, m.reason])).toEqual([["a", "not_returned"], ["b", "not_returned"]]);
 });
+
+it("does not apply an unused approval to a later response with the same id", async () => {
+  const store = memoryStore();
+  const provider = mockProviderMultiTurn((_, i) => i < 2
+    ? [{ type: "tool_call", callId: "x", name: "save", args: {} }]
+    : [{ type: "text", delta: "ok" }]);
+  let effects = 0;
+  const tool = defineTool({ ...config, needsApproval: true }).server(async () => ++effects);
+  const loop = nessi({ store, input: "go", systemPrompt: "", provider, tools: [tool] });
+  let asked = 0;
+  await collect(loop, event => {
+    if (event.type !== "tool_action_request") return;
+    asked++;
+    loop.push({ type: "approval_response", callId: "x", approved: asked === 1 });
+    if (asked === 1) loop.push({ type: "approval_response", callId: "x", approved: true });
+  });
+  expect(asked).toBe(2);
+  expect(effects).toBe(1);
+});
+
+it("does not execute when recording the start fails", async () => {
+  const store = memoryStore();
+  store.markToolStarted = async () => { throw new Error("lease lost"); };
+  let effects = 0;
+  const tool = defineTool(config).server(async () => ++effects);
+  const events = await collect(nessi({ store, systemPrompt: "", input: "go", provider: calls("a"), tools: [tool] }));
+  expect(events.at(-1)).toMatchObject({ reason: "error" });
+  expect(await results(store)).toEqual([]);
+  expect(effects).toBe(0);
+});
