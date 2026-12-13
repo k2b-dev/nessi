@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import { cloudflareDecision, systemOneDecision } from "../../../src/ai/index.js";
+import { systemOneDecision } from "../../../src/ai/index.js";
 import type { TransportReport } from "../../../src/ai/index.js";
 import { stubFetch } from "../helpers/fixtures.js";
 
@@ -118,12 +118,5 @@ describe("decision onTransport", () => {
     stubFetch(answer);
     const result = await router().decide({ state: "x", questions, onTransport: () => { throw new Error("telemetry down"); } });
     expect(result.answers.urgent.probability).toBe(0.8);
-  });
-
-  it("reports for the Cloudflare preset too", async () => {
-    stubFetch(() => Response.json({ success: true, result: { answers: { urgent: { type: "noul", noul: 0.2 } } } }));
-    const reports: TransportReport[] = [];
-    await cloudflareDecision("clef", { accountId: "acct", apiToken: "token" }).decide({ state: "x", questions, onTransport: (report) => reports.push(report) });
-    expect(reports).toEqual([expect.objectContaining({ status: 200, firstByteAt: expect.any(Number) })]);
   });
 });

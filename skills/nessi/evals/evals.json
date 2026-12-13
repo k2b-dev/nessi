@@ -42,6 +42,12 @@
       "prompt": "My shell tool returns very large output. I need the full output during the current Nessi loop and in storage/UI, but later user requests should send only exit code, changed files, and a short excerpt to the model. Show the supported API and explain resume behavior.",
       "expected_output": "A root defineTool() example using optional toHistoricalResult({ input, output, callId }). It should explain that Nessi derives and persists the historical value once, same-loop provider calls and resumes with the same loopId use the full result, later loop IDs use the historical value, storage/events/aggregates retain the full result, failures emit non-fatal tool_historical_result_error, and maxToolResultChars applies afterward.",
       "files": []
+    },
+    {
+      "id": 8,
+      "prompt": "Route support tickets with Clef Flash through Cortecs. Keep the triage function usable with a self-hosted System One endpoint. Return urgency, team and severity.",
+      "expected_output": "Use systemOneDecision with the Cortecs /v1 base URL and a server-side key. Accept a DecisionProvider in the triage function and call decide once with state, a timeout and noul, choice and score questions. Change only the model and endpoint configuration when switching servers. Read typed answers and usage.",
+      "files": []
     }
   ]
 }

@@ -37,9 +37,11 @@ const hetzner = openAICompatible({
 });
 ```
 
-For a private gateway such as Cortex, use its configured Chat Completions
-base URL and model identifier. Only set compatibility options the deployment
-requires. Keep credentials on the server.
+For Cortecs, use `https://api.cortecs.ai/v1` and the model ID from its
+catalog. The default chat settings work with `qwen4-35b-a3b`. Set
+`compat: { structuredOutput: "response_format" }` for models that support
+JSON Schema. For Clef Flash, see [decision models](#decision-models).
+Keep credentials on the server.
 
 ## Quick start
 
@@ -167,8 +169,13 @@ write lease and preserve concurrent updates to sibling calls. A crash between
 that write and the actual effect still leaves an uncertain outcome. Reconcile
 it with the application before repeating a non-idempotent operation.
 
+For live approvals, echo both `turnId` and `callId` from the open
+`tool_action_request`. Nessi ignores early or stale live approvals. After an
+approval times out, a later request with the same call ID requires its own
+`turnId` to distinguish the reply from a late answer.
+
 For a waiting call, pass the saved decision to the resumed loop before reading
-its events. Use the exact ID of the corresponding `tool_action_request`.
+its events. Verify the persisted action and omit the previous attempt’s `turnId`.
 
 ```ts
 const resumed = nessi({ loopId, store, provider, tools, systemPrompt });
@@ -464,6 +471,10 @@ block and issue sequence stays unchanged. `complete()` ignores previews;
   gateway footer now produces one terminal event. `loop_end.aggregate.usage`
   and timing cover this invocation. Resuming excludes historical tokens,
   even when the resumed message itself carries its original usage.
+- Send `turnId` with live approval responses. After a timeout, Nessi ignores
+  replies without it if a later request reuses the call ID.
+- If compaction fails after a context overflow, the loop reports the failure
+  as an issue and retains `context_overflow` as its end reason.
 - Keep the new call fields in storage. Older messages lack start evidence.
   A legacy server call uses its current replay policy. A saved approval alone
   no longer restarts a possibly executed unsafe call. Check pending actions
@@ -479,6 +490,12 @@ block and issue sequence stays unchanged. `complete()` ignores previews;
 - `maxTurns` applies per prompt. Steering starts a fresh prompt budget.
   `maxToolResultChars` now includes the omission marker. Truncation affects
   only the provider context. The store retains the full result.
+- For [decision models](#decision-models), replace `cloudflareDecision()`
+  and its `/ai/providers/cloudflare-decision` import with `systemOneDecision()`
+  and a System One endpoint. Direct Workers AI URLs use a different protocol.
+  Applications that need them must supply their own `DecisionProvider`.
+  The `systemone-decision` subpath now exports only `systemOneDecision` and
+  `SystemOneDecisionOptions`.
 - Remove the unused `compat.requiresAssistantAfterToolResult` option.
   `nessi.structured()` takes an output schema and no tools.
 
@@ -705,14 +722,15 @@ good fit for routing, triage and checks before an LLM acts. Nessi speaks the
 System One API (`POST /v1/systemone`) that these models share:
 
 ```ts
-import { complete, systemOneDecision } from "@k2b/nessi/ai";
+import { systemOneDecision } from "@k2b/nessi/ai";
 
 const router = systemOneDecision("clef-flash", {
-  baseURL: "https://decide.example.com/v1",
-  apiKey: process.env.DECISION_API_KEY,
+  baseURL: "https://api.cortecs.ai/v1",
+  apiKey: process.env.CORTECS_API_KEY,
 });
 
 const { answers } = await router.decide({
+  signal: AbortSignal.timeout(5_000),
   state: "Checkout has been failing for every customer for the last hour.",
   questions: {
     urgent: { type: "noul", instructions: "Is this support request urgent?" },
@@ -743,9 +761,9 @@ Question types:
 
 Option IDs are inferred from inline questions. For questions stored in a
 variable, keep the literal types with `satisfies DecisionQuestions` or
-`as const`. `state` accepts text or JSON-serializable data. Optional `images`
-(`{ data: base64, mediaType }`) are sent as data URLs; only multimodal models
-such as Clef accept them.
+`as const`. `state` accepts text or JSON-serializable data. Nessi sends optional `images`
+(`{ data: base64, mediaType }`) as data URLs. Verify image support for both
+the endpoint and the model before relying on image decisions.
 
 The result contains `model`, the typed `answers`, `usage` and `raw`, the
 unchanged provider response for fields Nessi does not map. Nessi checks that
@@ -763,16 +781,9 @@ Every provider checks its request headers before sending. An API key or header
 value with a line break or another character HTTP does not allow rejects with an
 error that names the header but never contains its value.
 
-For Clef on Cloudflare Workers AI, use the preset:
-
-```ts
-import { complete, cloudflareDecision } from "@k2b/nessi/ai";
-
-const router = cloudflareDecision("clef-flash", {
-  accountId: process.env.CLOUDFLARE_ACCOUNT_ID!,
-  apiToken: process.env.CLOUDFLARE_API_TOKEN!,
-});
-```
+Cortecs lists decision models at `GET /v1/models?tag=Decision`. A model can
+appear in the catalog even if the account excludes all its inference providers.
+Check provider permissions if HTTP 404 mentions `allowed_providers_filter`.
 
 A decision model does not replace the agent loop; it decides before the loop
 acts. For example, pick the tools for a turn and fall back to all tools when

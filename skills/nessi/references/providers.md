@@ -17,7 +17,7 @@ speech-to-text file uploads. It returns a separate `TranscriptionProvider` with
 `name`, `model` and `transcribe(request)`, not a chat `Provider`.
 
 ```ts
-import { complete, openAICompatibleTranscription } from "@k2b/nessi/ai";
+import { openAICompatibleTranscription } from "@k2b/nessi/ai";
 
 const speech = openAICompatibleTranscription("whisper-large-v3", {
   baseURL: "https://api.scaleway.ai/v1",
@@ -55,7 +55,7 @@ should appear while the user speaks. It talks to vLLM's `/v1/realtime`
 WebSocket, for example with `mistralai/Voxtral-Mini-4B-Realtime-2602`.
 
 ```ts
-import { complete, vllmRealtimeTranscription } from "@k2b/nessi/ai";
+import { vllmRealtimeTranscription } from "@k2b/nessi/ai";
 
 const speech = vllmRealtimeTranscription("voxtral-realtime", {
   baseURL: "https://vllm.example.com/v1",
@@ -86,24 +86,38 @@ for await (const event of speech.stream({ audio: pcm16Chunks, signal })) {
 
 Use `systemOneDecision(model, { baseURL, apiKey? })` from `@k2b/nessi/ai` for
 decision models behind the System One API (`POST {baseURL}/systemone`), e.g.
-self-hosted Clef, Kev or jev-local, or hosted Jev. Use
-`cloudflareDecision(model, { accountId, apiToken })` for Clef on Workers AI.
-Both return a `DecisionProvider` with `decide()`, not a chat `Provider`.
+Clef Flash through Cortecs or a self-hosted server. Pass the resulting
+`DecisionProvider` to the same application function for either endpoint.
 `decide()` accepts `signal` and `onTransport`; the transport report has the same
 shape as for model calls.
 
 ```ts
-const { answers, usage, raw } = await router.decide({
-  state: ticketText,
-  questions: {
-    urgent: { type: "noul", instructions: "Is this urgent?" },
-    team: { type: "choice", instructions: "Which team?", criteria: { billing: "Payments", technical: "Outages" } },
-    severity: { type: "score", instructions: "How severe?", criteria: ["None", "Minor", "Major"] },
-  },
-  signal,
+import { systemOneDecision, type DecisionProvider } from "@k2b/nessi/ai";
+
+const router = systemOneDecision("clef-flash", {
+  baseURL: "https://api.cortecs.ai/v1",
+  apiKey: process.env.CORTECS_API_KEY,
 });
-if (answers.team.confidence > 0.8) route(answers.team.choice); // "billing" | "technical"
+
+function triage(provider: DecisionProvider, ticketText: string) {
+  return provider.decide({
+    state: ticketText,
+    questions: {
+      urgent: { type: "noul", instructions: "Is this urgent?" },
+      team: { type: "choice", instructions: "Which team?", criteria: { billing: "Payments", technical: "Outages" } },
+      severity: { type: "score", instructions: "How severe?", criteria: ["None", "Minor", "Major"] },
+    },
+    signal: AbortSignal.timeout(5_000),
+  });
+}
+
+const { answers, usage } = await triage(router, "All customers are offline. Restore service now!");
+console.log(answers.team.choice, answers.urgent.value, answers.severity.level, usage.total);
 ```
+
+On Cortecs, find decision models with `GET /v1/models?tag=Decision`.
+Check that the key allows the model’s inference provider. A listed model
+can still return HTTP 404 with `allowed_providers_filter`.
 
 - Answers: `noul` has `probability` and `value`; `choice` has `choice`,
   `confidence`, `probabilities`; `score` has `score`, `level`, `confidence`,
@@ -173,7 +187,7 @@ Provider mappings:
 ## Chat endpoints
 
 ```ts
-import { complete, openAICompatible } from "@k2b/nessi/ai";
+import { openAICompatible } from "@k2b/nessi/ai";
 
 const provider = openAICompatible({
   name: "mistral",
@@ -198,12 +212,12 @@ provider with the same `name`.
 | --- | --- | --- |
 | OpenAI | `https://api.openai.com/v1` | `maxTokensField: "max_completion_tokens"`, `structuredOutput: "response_format"`, `thinkingFormat: "none"` |
 | OpenRouter | `https://openrouter.ai/api/v1` | `thinkingFormat: "reasoning_details"`, `reasoningFormat: "openrouter"`, `maxTokensField: "max_tokens"`, `structuredOutput: "response_format"`; optional `HTTP-Referer` and `X-Title` via `headers` |
+| Cortecs | `https://api.cortecs.ai/v1` | Defaults for chat. Set `structuredOutput: "response_format"` for models that support JSON Schema. |
 | Hetzner | `https://inference.hetzner.com/v1` | `maxTokensField: "max_tokens"`, `structuredOutput: "response_format"` for compatible models |
 | Mistral | `https://api.mistral.ai/v1` | as in the example: 9-character tool call IDs, tool results with `name`, reasoning as typed `thinking` chunks, no `stream_options` |
 | vLLM, Scaleway | e.g. `http://localhost:8000/v1` | `structuredOutput: "vllm_structured_outputs"` (guided decoding, not strict), `maxTokensField: "max_tokens"`, `thinkingFormat: "text"` |
 | Gemini | `https://generativelanguage.googleapis.com/v1beta/openai` | `toolCallSignatures: "google"` (keeps each tool call's thought signature and sends it back, as Gemini 3 requires), `maxTokensField: "max_tokens"`, `structuredOutput: "response_format"` |
 
-Use the configured base URL and model for a private Cortex deployment.
 Verify the model supports each selected feature. The adapter appends
 `/chat/completions` and never infers settings from the URL.
 

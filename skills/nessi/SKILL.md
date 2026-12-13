@@ -1,11 +1,11 @@
 ---
 name: nessi
-description: "Build applications with the @k2b/nessi TypeScript library. Use for creating or modifying a CLI, backend endpoint, service, prototype, provider switcher, streaming UI adapter, tool-calling workflow, structured-output task, agent loop, or AI integration using @k2b/nessi. Trigger for questions about root nessi(), nessi.structured(), @k2b/nessi/ai complete(), stream(), provider setup, audio transcription, speech-to-text, live or realtime transcription, Voxtral, decision models, System One, Clef, typed routing or triage decisions, Scaleway, responseFormat, the openAICompatible() adapter and its endpoint options for OpenAI, OpenRouter, Mistral, vLLM, Scaleway and other Chat Completions endpoints, message formats, multimodal input, canonical block streaming events, issue events for malformed tool streams, dynamic per-turn tool resolution, tool call IDs, loopId correlation, loop_end.aggregate metadata, loop-level stats, local or durable steering, historical tool results, context growth, tool execution events, usage accounting, generation options, provider timeouts, API keys, local models, context-overflow handling, or when choosing whether the provider-only /ai layer is enough versus the root APIs."
+description: "Build applications with the @k2b/nessi TypeScript library. Use for creating or modifying a CLI, backend endpoint, service, prototype, provider switcher, streaming UI adapter, tool-calling workflow, structured-output task, agent loop, or AI integration using @k2b/nessi. Trigger for questions about root nessi(), nessi.structured(), @k2b/nessi/ai complete(), stream(), provider setup, audio transcription, speech-to-text, live or realtime transcription, Voxtral, decision models, System One, Cortecs, Clef, typed routing or triage decisions, Scaleway, responseFormat, the openAICompatible() adapter and its endpoint options for OpenAI, OpenRouter, Mistral, vLLM, Scaleway and other Chat Completions endpoints, message formats, multimodal input, canonical block streaming events, issue events for malformed tool streams, dynamic per-turn tool resolution, tool call IDs, loopId correlation, loop_end.aggregate metadata, loop-level stats, local or durable steering, historical tool results, context growth, tool execution events, usage accounting, generation options, provider timeouts, API keys, local models, context-overflow handling, or when choosing whether the provider-only /ai layer is enough versus the root APIs."
 ---
 
 # @k2b/nessi Consumer Skill
 
-Use this skill to help someone build software on top of `@k2b/nessi`. Keep the focus on the public consumer API. Do not drift into repository-maintainer work unless the user explicitly asks to change nessi itself.
+Use this skill to help someone build software on top of `@k2b/nessi`. These examples target the public 2.x API. Do not drift into repository-maintainer work unless the user explicitly asks to change nessi itself.
 
 `@k2b/nessi` replaces the deprecated `@valentinkolb/nessi` package. Check the installed version and review the package migration notes before
 upgrading persisted sessions.
@@ -13,10 +13,11 @@ upgrading persisted sessions.
 ## First move
 
 1. Identify the application shape: CLI, backend route, browser adapter, service job, test fixture, or agent prototype.
-2. Identify the endpoint (OpenAI, OpenRouter, Mistral, vLLM/Scaleway, or another Chat Completions server) and take its `compat` settings from `references/providers.md`; `openAICompatible()` is the only chat adapter.
+2. For chat, use `openAICompatible()` with the endpoint settings in `references/providers.md`. For decisions, use the separate `DecisionProvider` interface below.
 3. Decide whether the user needs only the provider layer or the full agent loop:
    - Use `@k2b/nessi/ai` for provider calls, streaming, message normalization, tool-call extraction, and usage data.
-   - For audio transcription, use `openAICompatibleTranscription()` from `/ai` and read `references/providers.md`. It returns a separate `TranscriptionProvider` with `transcribe()`. For live transcription while the user speaks, use `vllmRealtimeTranscription()` and its `stream()`. For typed routing or triage decisions, use `systemOneDecision()` or `cloudflareDecision()` and `decide()`.
+   - For audio transcription, use `openAICompatibleTranscription()` from `/ai` and read `references/providers.md`. It returns a separate `TranscriptionProvider` with `transcribe()`. For live transcription while the user speaks, use `vllmRealtimeTranscription()` and its `stream()`.
+   - For routing or triage, call `decide({ state, questions })` on a `DecisionProvider` from `@k2b/nessi/ai`. Use `systemOneDecision()` for Cortecs and other System One endpoints. See the Clef Flash example in `references/providers.md`.
    - Use `nessi.structured()` from the package root when the user wants a schema-valid typed task result, without tools.
    - Use the `@k2b/nessi` root exports when the user wants an agent loop that executes tools, stores conversation history, handles approvals, or compacts context.
 4. Produce working TypeScript that matches the current public API:
@@ -77,10 +78,10 @@ Loop aggregate helpers:
 import { mergeUsage, cloneLoopAggregate, mergeLoopAggregates } from "@k2b/nessi";
 ```
 
-Provider constructors:
+Chat and decision APIs:
 
 ```ts
-import { complete, openAICompatible } from "@k2b/nessi/ai";
+import { complete, openAICompatible, systemOneDecision, type DecisionProvider } from "@k2b/nessi/ai";
 ```
 
 `openAICompatible()` is the only chat adapter; take each endpoint's `compat`
@@ -109,7 +110,7 @@ Common structured-output shape:
 
 ```ts
 import { nessi } from "@k2b/nessi";
-import { complete, openAICompatible } from "@k2b/nessi/ai";
+import { openAICompatible } from "@k2b/nessi/ai";
 import { z } from "zod";
 
 const result = await nessi.structured({
@@ -118,6 +119,7 @@ const result = await nessi.structured({
     model: "openai/gpt-4.1-mini",
     baseURL: "https://openrouter.ai/api/v1",
     apiKey: process.env.OPENROUTER_API_KEY,
+    compat: { maxTokensField: "max_tokens", structuredOutput: "response_format" },
   }),
   input: "Extract a task from: Ship onboarding by Friday.",
   outputName: "task",

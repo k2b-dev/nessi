@@ -39,7 +39,7 @@ Loop aggregate helpers are also available from the root package:
 import { mergeUsage, cloneLoopAggregate, mergeLoopAggregates } from "@k2b/nessi";
 ```
 
-Provider constructors use this shape:
+Pass the chat adapter a single configuration object.
 
 ```ts
 const provider = openAICompatible({
@@ -54,7 +54,7 @@ const provider = openAICompatible({
 
 ```ts
 import { nessi, defineTool, memoryStore } from "@k2b/nessi";
-import { complete, openAICompatible } from "@k2b/nessi/ai";
+import { openAICompatible } from "@k2b/nessi/ai";
 import { z } from "zod";
 
 const searchDocs = defineTool({
@@ -170,7 +170,7 @@ Use `nessi.structured()` when the app needs a typed object validated by Zod:
 
 ```ts
 import { nessi } from "@k2b/nessi";
-import { complete, openAICompatible } from "@k2b/nessi/ai";
+import { openAICompatible } from "@k2b/nessi/ai";
 import { z } from "zod";
 
 const result = await nessi.structured({
@@ -179,6 +179,7 @@ const result = await nessi.structured({
     model: "openai/gpt-4.1-mini",
     baseURL: "https://openrouter.ai/api/v1",
     apiKey: process.env.OPENROUTER_API_KEY,
+    compat: { maxTokensField: "max_tokens", structuredOutput: "response_format" },
   }),
   input: "Extract a task from: Ship the onboarding flow by Friday.",
   outputName: "task",
@@ -246,7 +247,7 @@ console.log(result.usage);
 ## Streaming text
 
 ```ts
-import { complete, openAICompatible } from "@k2b/nessi/ai";
+import { openAICompatible } from "@k2b/nessi/ai";
 
 const provider = openAICompatible({
   name: "ollama",
@@ -285,7 +286,7 @@ for await (const event of provider.stream({ messages })) {
 ## Minimal provider switcher
 
 ```ts
-import { complete, openAICompatible, type Provider } from "@k2b/nessi/ai";
+import { openAICompatible, type Provider } from "@k2b/nessi/ai";
 
 function createProvider(name: "local" | "hosted"): Provider {
   if (name === "local") {
@@ -303,7 +304,7 @@ function createProvider(name: "local" | "hosted"): Provider {
 
 ## Common mistakes
 
-- Do not call provider constructors with an object containing `model`; use `(model, options?)`.
+- Use `openAICompatible({ name, model, baseURL, apiKey, compat })` for chat. Decision and transcription constructors take `(model, options)`.
 - Do not put hosted provider API keys in browser code.
 - Do not expect `@k2b/nessi/ai` to execute tools; it emits normalized tool-call data.
 - Do not assume every provider supports every content type, tool behavior, or thinking event.

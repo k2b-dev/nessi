@@ -1,6 +1,5 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import {
-  cloudflareDecision,
   complete,
   openAICompatible,
   openAICompatibleTranscription,
@@ -33,7 +32,6 @@ const failure = async (run: () => unknown) => {
 const paths: Array<[string, (key: string, headers?: Record<string, string>) => unknown]> = [
   ["chat", (key, headers) => complete(openAICompatible({ name: "chat", model: "m", baseURL: BASE, apiKey: key, headers }), { messages: [] })],
   ["systemOne decision", (key, headers) => systemOneDecision("clef", { baseURL: BASE, apiKey: key, headers }).decide({ state: "x", questions: question })],
-  ["Cloudflare decision", (key) => cloudflareDecision("clef", { accountId: "acct", apiToken: key }).decide({ state: "x", questions: question })],
   ["transcription", (key, headers) => openAICompatibleTranscription("whisper", { baseURL: BASE, apiKey: key, headers }).transcribe({ file: audio })],
 ];
 
@@ -61,7 +59,7 @@ describe("invalid header values", () => {
     });
   }
 
-  for (const [label, run] of paths.filter(([name]) => name !== "Cloudflare decision")) {
+  for (const [label, run] of paths) {
     it(`${label}: rejects a broken custom header without repeating it`, async () => {
       stubFetch(() => new Response("{}"));
       const message = await failure(() => run("valid-key", { "X-Tenant": "TENANT-CANARY\r\nX-Evil: 1" }));
