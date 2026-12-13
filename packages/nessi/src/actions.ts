@@ -15,6 +15,9 @@ export function within<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> 
 /** Parallel tools may ask questions concurrently. Only one request is visible at a time. */
 export function createActions(timing: { actionWaitMs: number }) {
   const buffered: InboundEvent[] = [];
+  let seeding = true;
+  const expiredApprovals = new Set<string>();
+  let openApproval: ((event: InboundEvent) => boolean) | undefined;
   let wake: (() => void) | undefined;
   let tail = Promise.resolve();
 
@@ -23,13 +26,15 @@ export function createActions(timing: { actionWaitMs: number }) {
     const turn = Promise.withResolvers<void>();
     tail = previous.then(() => turn.promise);
     const type = request.kind === "client_tool" ? "tool_result" : "approval_response";
-    const matches = (event: InboundEvent) => event.type === type && event.callId === request.callId;
+    const matches = (event: InboundEvent) => event.type === type && event.callId === request.callId
+      && (event.type !== "approval_response" || event.turnId === undefined || event.turnId === request.turnId);
     let started: number | undefined;
     try {
       await within(previous, signal);
       signal.throwIfAborted();
       if (!buffered.some(matches)) {
         started = Date.now();
+        if (type === "approval_response") openApproval = matches;
         yield request;
       }
       while (true) {
@@ -45,6 +50,9 @@ export function createActions(timing: { actionWaitMs: number }) {
         }
       }
     } finally {
+      if (openApproval === matches) openApproval = undefined;
+      // A late answer may arrive even after the next request with the same ID is visible.
+      if (signal.aborted && type === "approval_response" && started !== undefined) expiredApprovals.add(request.callId);
       if (started !== undefined) timing.actionWaitMs += Math.max(0, Date.now() - started);
       turn.resolve();
     }
@@ -52,7 +60,14 @@ export function createActions(timing: { actionWaitMs: number }) {
 
   return {
     ask,
+    start() { seeding = false; },
     push(event: InboundEvent) {
+      // Allow saved decisions before iteration. Client results can still arrive out of order.
+      if (event.type === "approval_response" && !seeding) {
+        if (!openApproval?.(event)) return;
+        if (event.turnId === undefined && expiredApprovals.has(event.callId)) return;
+        openApproval = undefined;
+      }
       buffered.push(event);
       wake?.();
     },

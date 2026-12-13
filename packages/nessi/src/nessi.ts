@@ -160,6 +160,21 @@ export const nessi = (options: NessiOptions): NessiLoop => {
     log, store, signal, actions, resolveToolSnapshot, maxParallelToolCalls,
   );
 
+  async function* tryCompact(entries: StoreEntry[], force: boolean, fillRatio?: number) {
+    if (!compact) return false;
+    try {
+      return yield* runCompaction(compact, {
+        entries, store, provider, usage: lastUsage, force, fillRatio, signal, reasoningEffort, extraBody,
+      }, { agentId, loopId });
+    } catch (error) {
+      if (signal.aborted) throw error;
+      const issue = runtimeIssue(new Error(`Compaction failed: ${toErrorMessage(error)}`));
+      recordIssue(issue);
+      yield issueEvent(issue);
+      return "failed" as const;
+    }
+  }
+
   async function* run(): AsyncGenerator<OutboundEvent> {
     let providerTurn = 0;
     let eventTurnIndex = 0;
@@ -243,18 +258,9 @@ export const nessi = (options: NessiOptions): NessiLoop => {
         if (compact && !compactionRetried) {
           const fillRatio = computeFillRatio(messages);
           const shouldForce = typeof fillRatio === "number" && fillRatio >= 0.85;
-          let reload = true;
-          try {
-            reload = yield* runCompaction(compact, {
-              entries, store, provider, usage: lastUsage, force: shouldForce, fillRatio, signal, reasoningEffort, extraBody,
-            }, { agentId, loopId });
-          } catch (error) {
-            if (signal.aborted) throw error;
-            const issue = runtimeIssue(new Error(`Compaction failed: ${toErrorMessage(error)}`));
-            recordIssue(issue);
-            yield issueEvent(issue);
-          }
-          if (reload) {
+          // A failed summarizer may already have written to the store.
+          const reload = yield* tryCompact(entries, shouldForce, fillRatio);
+          if (reload !== false) {
             entries = await store.load();
             messages = prepareProviderMessages(entries);
           }
@@ -276,10 +282,9 @@ export const nessi = (options: NessiOptions): NessiLoop => {
             const fillRatio = typeof overflowRatio === "number"
               ? Math.max(estimatedFillRatio ?? 0, overflowRatio)
               : estimatedFillRatio;
-            const applied = yield* runCompaction(compact, {
-              entries, store, provider, usage: lastUsage, force: true, fillRatio, signal, reasoningEffort, extraBody,
-            }, { agentId, loopId });
-            if (applied) {
+            const applied = yield* tryCompact(entries, true, fillRatio);
+            signal.throwIfAborted();
+            if (applied === true) {
               compactionRetried = true;
               continue;
             }
@@ -411,6 +416,7 @@ export const nessi = (options: NessiOptions): NessiLoop => {
     [Symbol.asyncIterator]() {
       return {
         async next() {
+          actions.start();
           attachExternalSignal();
           return generator.next();
         },

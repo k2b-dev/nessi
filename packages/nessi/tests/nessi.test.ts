@@ -1602,6 +1602,7 @@ describe("nessi core loop", () => {
     expect(issue.type).toBe("issue");
     if (issue.type !== "issue") return;
     expect(issue.issue.message).toContain("overflow compact failed");
+    expect(events.at(-1)).toMatchObject({ type: "loop_end", reason: "context_overflow" });
   });
 
   it("handles multiple tools in one turn", async () => {

@@ -166,6 +166,33 @@ it("does not apply an unused approval to a later response with the same id", asy
   expect(effects).toBe(1);
 });
 
+it("ignores an approval arriving between a timeout and the next request with the same ID", async () => {
+  const provider = mockProviderMultiTurn((_, i) => i < 2
+    ? [{ type: "tool_call", callId: "x", name: "save", args: {} }]
+    : [{ type: "text", delta: "ok" }]);
+  let effects = 0;
+  const tool = defineTool({ ...config, needsApproval: true, timeoutMs: 40 }).server(async () => ++effects);
+  const store = memoryStore();
+  const loop = nessi({ store, input: "go", systemPrompt: "", provider, tools: [tool] });
+  const requests: string[] = [];
+  await collect(loop, event => {
+    if (event.type === "turn_end" && event.turnIndex === 0) {
+      loop.push({ type: "approval_response", callId: "x", approved: true });
+    }
+    if (event.type !== "tool_action_request") return;
+    requests.push(event.turnId);
+    if (requests.length === 2) {
+      // A delayed reply may also arrive while a different request is already open.
+      loop.push({ type: "approval_response", callId: "x", approved: true });
+      loop.push({ type: "approval_response", callId: "x", turnId: requests[0]!, approved: true });
+      loop.push({ type: "approval_response", callId: "x", turnId: event.turnId, approved: false });
+    }
+  });
+  expect(effects).toBe(0);
+  expect(requests).toHaveLength(2);
+  expect((await results(store)).map(m => m.reason)).toEqual(["timeout", "approval_denied"]);
+});
+
 it("does not execute when recording the start fails", async () => {
   const store = memoryStore();
   store.markToolStarted = async () => { throw new Error("lease lost"); };

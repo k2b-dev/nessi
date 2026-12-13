@@ -173,6 +173,9 @@ streams report issues without managing retries or executing tools.
 
 ## Recovery and approvals
 
+For live approvals, send `loop.push({ type: "approval_response", turnId: event.turnId, callId: event.callId, approved })`
+for the open request. After a timeout, a later request with the same call ID
+requires its own turn ID. For a verified saved answer, omit the old turn ID.
 Resume without `input` and pass saved answers with `loop.push()` before
 iterating. Bind decisions to the persisted request and its exact action ID.
 A call ID can repeat in a later response. Keep one writer per session.
