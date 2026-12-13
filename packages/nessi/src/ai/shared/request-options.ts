@@ -1,5 +1,12 @@
 import type { GenerateRequest, ProviderRequestDefaults, ReasoningEffort } from "../types.js";
 
+/** Scan only the trailing slashes, even when the path contains long runs of slashes. */
+export function endpointURL(baseURL: string, path: string): string {
+  let end = baseURL.length;
+  while (end > 0 && baseURL[end - 1] === "/") end--;
+  return `${baseURL.slice(0, end)}/${path}`;
+}
+
 /** The effort to send: the request's, else the provider default, else undefined (model default). */
 export const resolveReasoning = (request: GenerateRequest, defaults?: ProviderRequestDefaults): ReasoningEffort | undefined =>
   request.reasoningEffort ?? defaults?.reasoningEffort;

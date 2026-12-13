@@ -26,8 +26,8 @@ separate `transcribe()` API. Configure the endpoint and model for Scaleway,
 OpenAI or another compatible service. For live audio, `vllmRealtimeTranscription()`
 streams text while the user speaks. See [audio transcription](packages/nessi/README.md#audio-transcription).
 
-For fast typed routing and checks, `systemOneDecision()` and `cloudflareDecision()`
-query decision models such as Clef through the System One API. See
+For typed routing and checks, use `systemOneDecision()` with a System One
+endpoint such as Cortecs to query Clef Flash. See
 [decision models](packages/nessi/README.md#decision-models).
 
 ```ts

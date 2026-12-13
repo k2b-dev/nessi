@@ -12,7 +12,6 @@
     "./ai/providers/openai-compatible-transcription": "./src/ai/providers/openai-compatible-transcription.ts",
     "./ai/providers/vllm-realtime-transcription": "./src/ai/providers/vllm-realtime-transcription.ts",
     "./ai/providers/systemone-decision": "./src/ai/providers/systemone-decision.ts",
-    "./ai/providers/cloudflare-decision": "./src/ai/providers/cloudflare-decision.ts",
     "./ai/providers/openai-compatible": "./src/ai/providers/openai-compatible.ts"
   },
   "scripts": {

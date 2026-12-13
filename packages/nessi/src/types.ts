@@ -112,7 +112,8 @@ export type OutboundEvent =
   | (LoopEventFields & { type: "loop_end"; reason: DoneReason; aggregate: LoopAggregate });
 
 export type InboundEvent =
-  | { type: "approval_response"; callId: string; approved: boolean }
+  /** Echo the request turnId for live replies. Omit it when seeding a verified saved decision before resume. */
+  | { type: "approval_response"; callId: string; turnId?: string; approved: boolean }
   | { type: "tool_result"; callId: string; result: unknown };
 
 export type DoneReason = "stop" | "max_turns" | "context_overflow" | "error" | "aborted";

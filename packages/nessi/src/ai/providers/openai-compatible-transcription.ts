@@ -1,3 +1,4 @@
+import { endpointURL } from "../shared/request-options.js";
 import { assertHeaderValues, formatConnectionError, normalizeHttpError } from "../shared/errors.js";
 import type { TranscriptionProvider } from "../transcription.js";
 
@@ -12,7 +13,7 @@ export const openAICompatibleTranscription = (
   model: string,
   options: OpenAICompatibleTranscriptionOptions,
 ): TranscriptionProvider => {
-  const baseURL = options.baseURL.replace(/\/+$/, "");
+  const url = endpointURL(options.baseURL, "audio/transcriptions");
   const name = options.name ?? "openai-compatible";
   // `Headers` rejects an invalid value with a message that repeats it, so check before building them.
   assertHeaderValues(name, { ...options.headers });
@@ -40,7 +41,7 @@ export const openAICompatibleTranscription = (
       if (request.language !== undefined) body.append("language", request.language);
       if (request.prompt !== undefined) body.append("prompt", request.prompt);
 
-      const response = await fetch(`${baseURL}/audio/transcriptions`, {
+      const response = await fetch(url, {
         method: "POST",
         headers,
         body,

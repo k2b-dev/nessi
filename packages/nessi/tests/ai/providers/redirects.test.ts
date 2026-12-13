@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import { cloudflareDecision, complete, openAICompatibleTranscription, systemOneDecision } from "../../../src/ai/index.js";
+import { complete, openAICompatibleTranscription, systemOneDecision } from "../../../src/ai/index.js";
 import { endpoint, ENDPOINT_NAMES } from "../helpers/endpoints.js";
 import type { Provider, StreamEvent } from "../../../src/ai/types.js";
 
@@ -74,14 +74,11 @@ describe("provider redirects", () => {
     expect(leaked).toEqual([]);
   });
 
-  it("decision providers refuse a redirect instead of resending credentials", async () => {
+  it("System One refuses a redirect instead of resending credentials", async () => {
     const questions = { urgent: { type: "noul", instructions: "Is this urgent?" } } as const;
     const systemOne = redirectingEndpoint();
-    const cloudflare = redirectingEndpoint();
     await expect(systemOneDecision("clef", { baseURL: systemOne.baseURL, apiKey: SECRET }).decide({ state: "x", questions }))
       .rejects.toThrow();
-    await expect(cloudflareDecision("clef", { baseURL: cloudflare.baseURL, accountId: "a", apiToken: SECRET }).decide({ state: "x", questions }))
-      .rejects.toThrow();
-    expect([...systemOne.leaked, ...cloudflare.leaked]).toEqual([]);
+    expect(systemOne.leaked).toEqual([]);
   });
 });

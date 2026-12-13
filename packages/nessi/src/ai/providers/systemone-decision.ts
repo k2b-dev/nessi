@@ -1,3 +1,4 @@
+import { endpointURL } from "../shared/request-options.js";
 import type {
   ChoiceQuestion,
   DecisionAnswer,
@@ -21,23 +22,13 @@ export type SystemOneDecisionOptions = {
   name?: string;
 };
 
-type DecisionEndpoint = {
-  name: string;
-  model: string;
-  url: string;
-  headers: Record<string, string>;
-  /** Extracts the System One response from a provider-specific envelope. */
-  unwrap?: (body: unknown) => unknown;
-};
-
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
 const isProbability = (value: unknown): value is number =>
   typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1;
 
-/** Finds a readable message in the common error body shapes (OpenAI, Cloudflare, FastAPI). */
-export const decisionErrorMessage = (body: unknown): string | undefined => {
+const decisionErrorMessage = (body: unknown): string | undefined => {
   if (!isRecord(body)) return undefined;
   const firstError = Array.isArray(body.errors) ? body.errors[0] : undefined;
   if (isRecord(firstError) && typeof firstError.message === "string") return firstError.message;
@@ -113,20 +104,28 @@ const readBody = async (response: Response, onFirstByte: () => void, signal?: Ab
   return text + decoder.decode();
 };
 
-/** Shared System One client; presets differ only in URL, headers and response envelope. */
-export const createDecisionProvider = (endpoint: DecisionEndpoint): DecisionProvider => ({
-  name: endpoint.name,
-  model: endpoint.model,
-  async decide<const TQuestions extends DecisionQuestions>(
+/**
+ * Typed decisions from any model behind the System One `/v1/systemone` API, such as
+ * self-hosted Clef or Kev servers, or a hosted Jev endpoint.
+ */
+export const systemOneDecision = (model: string, options: SystemOneDecisionOptions): DecisionProvider => {
+  const headers: Record<string, string> = { ...options.headers };
+  if (options.apiKey) {
+    for (const key of Object.keys(headers)) if (key.toLowerCase() === "authorization") delete headers[key];
+    headers.Authorization = `Bearer ${options.apiKey}`;
+  }
+  const name = options.name ?? "systemone";
+  const url = endpointURL(options.baseURL, "systemone");
+  headers["Content-Type"] = "application/json";
+
+  async function decide<const TQuestions extends DecisionQuestions>(
     { state, questions, images, signal, onTransport }: DecisionRequest<TQuestions>,
   ): Promise<DecisionResult<TQuestions>> {
     signal?.throwIfAborted();
-    const { name } = endpoint;
-    const headers = { ...endpoint.headers, "Content-Type": "application/json" };
     assertHeaderValues(name, headers);
     // Built first: a request that cannot be serialized is never sent and reports nothing.
     const body = JSON.stringify({
-      model: endpoint.model,
+      model,
       state,
       questions,
       ...(images?.length ? { images: images.map((image) => `data:${image.mediaType};base64,${image.data}`) } : {}),
@@ -138,7 +137,7 @@ export const createDecisionProvider = (endpoint: DecisionEndpoint): DecisionProv
       report.firstByteAt ??= Date.now();
     };
     try {
-      const response = await fetch(endpoint.url, {
+      const response = await fetch(url, {
         method: "POST",
         headers,
         body,
@@ -170,9 +169,8 @@ export const createDecisionProvider = (endpoint: DecisionEndpoint): DecisionProv
         throw new Error(`${name} ${response.status}: ${decisionErrorMessage(parsed) ?? (text || response.statusText)}`);
       }
 
-      const raw = endpoint.unwrap ? endpoint.unwrap(parsed) : parsed;
-      if (!isRecord(raw) || !isRecord(raw.answers)) throw new Error(`${name} returned a decision without answers.`);
-      const result = raw as SystemOneResponse & { answers: Record<string, unknown> };
+      if (!isRecord(parsed) || !isRecord(parsed.answers)) throw new Error(`${name} returned a decision without answers.`);
+      const result = parsed as SystemOneResponse & { answers: Record<string, unknown> };
 
       const answers: Record<string, DecisionAnswer> = {};
       for (const [id, question] of Object.entries(questions)) {
@@ -184,7 +182,7 @@ export const createDecisionProvider = (endpoint: DecisionEndpoint): DecisionProv
       const input = result.usage?.input_tokens ?? 0;
       const output = result.usage?.output_tokens ?? 0;
       return {
-        model: typeof result.model === "string" ? result.model : endpoint.model,
+        model: typeof result.model === "string" ? result.model : model,
         // Each answer was validated against its question above.
         answers: answers as DecisionAnswers<TQuestions>,
         usage: { input, output, total: input + output },
@@ -197,23 +195,7 @@ export const createDecisionProvider = (endpoint: DecisionEndpoint): DecisionProv
         // Observation only: a failing hook must not change the request's outcome.
       }
     }
-  },
-});
-
-/**
- * Typed decisions from any model behind the System One `/v1/systemone` API, such as
- * self-hosted Clef or Kev servers, or a hosted Jev endpoint.
- */
-export const systemOneDecision = (model: string, options: SystemOneDecisionOptions): DecisionProvider => {
-  const headers: Record<string, string> = { ...options.headers };
-  if (options.apiKey) {
-    for (const key of Object.keys(headers)) if (key.toLowerCase() === "authorization") delete headers[key];
-    headers.Authorization = `Bearer ${options.apiKey}`;
   }
-  return createDecisionProvider({
-    name: options.name ?? "systemone",
-    model,
-    url: `${options.baseURL.replace(/\/+$/, "")}/systemone`,
-    headers,
-  });
+
+  return { name, model, decide };
 };

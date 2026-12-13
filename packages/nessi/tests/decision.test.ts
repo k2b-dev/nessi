@@ -1,6 +1,5 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import {
-  cloudflareDecision,
   systemOneDecision,
   type ChoiceAnswer,
   type DecisionProvider,
@@ -124,6 +123,14 @@ describe("System One decisions", () => {
       .rejects.toThrow(`systemone returned an invalid answer for question "${question}".`);
   });
 
+  it("keeps the first gateway error when a decision endpoint rejects the model", async () => {
+    const baseURL = endpoint(() => Response.json({
+      errors: [{ message: "No endpoint passed allowed_providers_filter" }],
+    }, { status: 404 }));
+    await expect(decideTicket(systemOneDecision("clef", { baseURL })))
+      .rejects.toThrow("systemone 404: No endpoint passed allowed_providers_filter");
+  });
+
   it("reports HTTP errors with the provider message", async () => {
     const baseURL = endpoint(() => Response.json({ detail: "criteria must not be empty" }, { status: 422 }));
 
@@ -157,36 +164,6 @@ describe("System One decisions", () => {
   it("reports connection failures", async () => {
     await expect(decideTicket(systemOneDecision("clef", { baseURL: "http://127.0.0.1:1/v1" })))
       .rejects.toThrow("systemone connection failed:");
-  });
-});
-
-describe("Cloudflare decisions", () => {
-  it("calls Workers AI and unwraps its response envelope", async () => {
-    const baseURL = endpoint(() => Response.json({
-      result: { model: "clef", answers: systemOneAnswers, usage: { input_tokens: 9, output_tokens: 0 } },
-      success: true,
-      errors: [],
-      messages: [],
-    }));
-    const provider = cloudflareDecision("clef", { accountId: "acc 1", apiToken: "cf-token", baseURL });
-
-    const { answers, usage } = await decideTicket(provider);
-
-    expect(answers.team.choice).toBe("technical");
-    expect(usage).toEqual({ input: 9, output: 0, total: 9 });
-    expect(requests[0]?.path).toBe("/accounts/acc%201/ai/run/@cf/cloudflare/clef");
-    expect(requests[0]?.headers.get("authorization")).toBe("Bearer cf-token");
-    expect(requests[0]?.body.model).toBe("clef");
-  });
-
-  it("reports Cloudflare error envelopes", async () => {
-    const failing = endpoint(() => Response.json({ success: false, errors: [{ code: 10000, message: "Authentication error" }] }, { status: 401 }));
-    await expect(decideTicket(cloudflareDecision("clef", { accountId: "a", apiToken: "bad", baseURL: failing })))
-      .rejects.toThrow("cloudflare 401: Authentication error");
-
-    const unsuccessful = endpoint(() => Response.json({ result: null, success: false, errors: [{ message: "Model is busy" }] }));
-    await expect(decideTicket(cloudflareDecision("clef", { accountId: "a", apiToken: "t", baseURL: unsuccessful })))
-      .rejects.toThrow("cloudflare decision failed: Model is busy");
   });
 });
 

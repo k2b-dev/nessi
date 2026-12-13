@@ -5,8 +5,6 @@ export { openAICompatibleTranscription } from "./providers/openai-compatible-tra
 export type { OpenAICompatibleTranscriptionOptions } from "./providers/openai-compatible-transcription.js";
 export { systemOneDecision } from "./providers/systemone-decision.js";
 export type { SystemOneDecisionOptions } from "./providers/systemone-decision.js";
-export { cloudflareDecision } from "./providers/cloudflare-decision.js";
-export type { CloudflareDecisionOptions } from "./providers/cloudflare-decision.js";
 export type {
   ChoiceAnswer,
   ChoiceQuestion,
