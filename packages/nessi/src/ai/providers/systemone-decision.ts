@@ -1,3 +1,4 @@
+import { endpointURL } from "../shared/request-options.js";
 import type {
   ChoiceQuestion,
   DecisionAnswer,
@@ -114,7 +115,7 @@ export const systemOneDecision = (model: string, options: SystemOneDecisionOptio
     headers.Authorization = `Bearer ${options.apiKey}`;
   }
   const name = options.name ?? "systemone";
-  const url = `${options.baseURL.replace(/\/+$/, "")}/systemone`;
+  const url = endpointURL(options.baseURL, "systemone");
   headers["Content-Type"] = "application/json";
 
   async function decide<const TQuestions extends DecisionQuestions>(

@@ -1,3 +1,4 @@
+import { endpointURL } from "../shared/request-options.js";
 import type {
   RealtimeTranscriptionProvider,
   RealtimeWebSocket,
@@ -41,7 +42,7 @@ const globalWebSocket: RealtimeWebSocketFactory = (url, headers) => {
 };
 
 const realtimeURL = (baseURL: string) => {
-  const url = new URL(`${baseURL.replace(/\/+$/, "")}/realtime`);
+  const url = new URL(endpointURL(baseURL, "realtime"));
   if (url.protocol === "http:") url.protocol = "ws:";
   if (url.protocol === "https:") url.protocol = "wss:";
   return url.toString();

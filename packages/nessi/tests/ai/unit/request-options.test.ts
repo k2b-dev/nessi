@@ -1,5 +1,12 @@
 import { describe, expect, it } from "bun:test";
-import { resolveReasoning, withExtraBody } from "../../../src/ai/shared/request-options.js";
+import { endpointURL, resolveReasoning, withExtraBody } from "../../../src/ai/shared/request-options.js";
+
+it("joins endpoint paths without changing interior slashes, including long runs", () => {
+  const slashes = "/".repeat(100_000);
+  const base = `https://gateway.test${slashes}v1`;
+  expect(endpointURL(base, "systemone")).toBe(`${base}/systemone`);
+  expect(endpointURL(base + slashes, "chat/completions")).toBe(`${base}/chat/completions`);
+});
 
 describe("resolveReasoning", () => {
   it("prefers the request effort over the provider default", () => {

@@ -2,7 +2,7 @@ import { inBandReasoning } from "../shared/in-band-reasoning.js";
 import { buildRequest, errorEnvelope, malformedRecordError, streamEndedError } from "../shared/errors.js";
 import { assertOnlySupportedFiles } from "../shared/messages.js";
 import { parseJsonRecord, stringifyJson, toolArgumentsText } from "../shared/json.js";
-import { resolveReasoning, withExtraBody } from "../shared/request-options.js";
+import { endpointURL, resolveReasoning, withExtraBody } from "../shared/request-options.js";
 import { MAX_STREAM_RECORD_CHARS, StreamRecordTooLargeError } from "../shared/sse.js";
 import { openSSEStream } from "../shared/stream-helpers.js";
 import { normalizeProviderStream } from "../shared/tool-stream-normalizer.js";
@@ -268,7 +268,7 @@ const applyReasoning = (body: Record<string, unknown>, request: GenerateRequest,
 };
 
 export const openAICompatible = (config: OpenAICompatibleConfig): Provider => {
-  const baseURL = config.baseURL.replace(/\/+$/, "");
+  const url = endpointURL(config.baseURL, "chat/completions");
   const contextWindow = config.contextWindow ?? 128_000;
   const resolveTemperature = (request: GenerateRequest) => request.temperature ?? config.temperature;
 
@@ -316,7 +316,7 @@ export const openAICompatible = (config: OpenAICompatibleConfig): Provider => {
       if (config.apiKey) headers.Authorization = `Bearer ${config.apiKey}`;
 
       const result = await openSSEStream(
-        `${baseURL}/chat/completions`,
+        url,
         headers,
         withExtraBody(body, request, config),
         config.name,
