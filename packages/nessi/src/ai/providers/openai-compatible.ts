@@ -79,6 +79,7 @@ type SSEChunk = {
       }>;
     };
     finish_reason: string | null;
+    native_finish_reason?: string;
   }>;
   usage?: {
     /** Includes `prompt_tokens_details.cached_tokens`. */
@@ -335,6 +336,7 @@ export const openAICompatible = (config: OpenAICompatibleConfig): Provider => {
       const pendingToolCalls: ToolBuffer[] = [];
       let latestUsage: Usage | undefined;
       let latestFinishReason: AssistantStopReason | undefined;
+      let streamFailure: string | undefined;
       const idPrefix = fallbackToolCallPrefix(config.name);
       let sawDone = false;
       // Reasoning items arrive in pieces keyed by `index`, sometimes with the signature after the
@@ -508,6 +510,11 @@ export const openAICompatible = (config: OpenAICompatibleConfig): Provider => {
           }
         }
 
+        // Some gateways translate an upstream failure to "stop". Keep reading for
+        // the usage footer, but never finalize the pending calls from a failed stream.
+        if (choice.native_finish_reason?.toLowerCase() === "malformed_response") {
+          streamFailure = choice.native_finish_reason;
+        } else if (choice.finish_reason === "network_error") streamFailure = choice.finish_reason;
         if (choice.finish_reason) latestFinishReason = finishReason(latestFinishReason, choice.finish_reason);
       }
 
@@ -515,6 +522,12 @@ export const openAICompatible = (config: OpenAICompatibleConfig): Provider => {
         if (latestUsage) yield { type: "usage", usage: latestUsage };
         yield* contentSpans(contentReasoning.flush(true));
         throw error;
+      }
+      if (streamFailure) {
+        yield* contentSpans(contentReasoning.flush(true));
+        if (latestUsage) yield { type: "usage", usage: latestUsage };
+        yield { type: "error", error: `${config.name} ended the stream with ${streamFailure}.`, code: streamFailure, retryable: true };
+        return;
       }
       yield* contentSpans(contentReasoning.flush(refused || latestFinishReason === "max_tokens" || latestFinishReason === "error" || (!latestFinishReason && !sawDone)));
       if (!latestFinishReason && !sawDone) {

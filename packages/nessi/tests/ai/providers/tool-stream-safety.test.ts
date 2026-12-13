@@ -115,3 +115,18 @@ it("never guesses which of two calls an unaddressed fragment belongs to", async 
   );
   expect(await run()).toMatchObject({ effects: 0, end: { reason: "error" } });
 });
+
+it("reports an upstream malformed response hidden behind a gateway stop", async () => {
+  stream(frame({ reasoning: "thinking" }), {
+    choices: [{ index: 0, delta: {}, finish_reason: "stop", native_finish_reason: "MALFORMED_RESPONSE" }],
+    usage,
+  });
+  const result = await complete(provider, { messages: [] }).catch((error: unknown) => error);
+  expect(result).toMatchObject({ kind: "provider_error", code: "MALFORMED_RESPONSE", retryable: true, usage: { total: 14 } });
+});
+
+it("retains the failure code and cost when a gateway reports a network interruption", async () => {
+  stream(frame({ tool_calls: [call(0, "a", "save", "{}")] }, "network_error"), { choices: [], usage });
+  const result = await complete(provider, { messages: [] }).catch((error: unknown) => error);
+  expect(result).toMatchObject({ kind: "provider_error", code: "network_error", retryable: true, usage: { total: 14 } });
+});
