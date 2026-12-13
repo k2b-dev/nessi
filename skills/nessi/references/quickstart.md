@@ -108,7 +108,7 @@ generated `event.loopId` if omitted.
 
 `turn_end` is emitted for each internal provider turn. A single user request
 with tools can have multiple internal turns. Use the final `loop_end.aggregate`
-for one logical response group, aggregate usage, timing, assistant-turn count,
+for this invocation’s usage, timing, assistant-turn count,
 tool-call count, tool-error count, and structured issues:
 
 ```ts
@@ -207,7 +207,7 @@ Failures throw `StructuredOutputError` with a `code`: `invalid_output`,
 provider ended it with an error, a refusal, or an interruption), `aborted`,
 or `loop_failed`. Output from a response that did not end normally is never
 accepted or repaired. Failures carry `details.aggregate` with the usage and
-timing of the responses that completed. `nessi.structured()` takes no tools; use
+timing of attempts, including usage reported before a failure. `nessi.structured()` takes no tools; use
 the full `nessi()` loop for tool work.
 
 ## One-shot completion
