@@ -58,6 +58,8 @@ export type {
   ToolSpec,
   TimeoutIssue,
   Usage,
+  UsageCost,
+  CostReader,
   UserMessage,
 } from "./ai/index.js";
 
@@ -107,8 +109,7 @@ export type OutboundEvent =
   | (TurnEventFields & { type: "tool_execution_end"; callId: string; name: string; result: unknown; isError?: boolean })
   | (TurnEventFields & { type: "turn_end"; message: AssistantMessage })
   | (LoopEventFields & { type: "steer_applied"; message: string })
-  | (LoopEventFields & { type: "compaction_start" })
-  | (LoopEventFields & { type: "compaction_end" })
+  | CompactionEvent
   | (LoopEventFields & { type: "loop_end"; reason: DoneReason; aggregate: LoopAggregate });
 
 export type InboundEvent =
@@ -130,6 +131,8 @@ export type LoopToolIssueAggregate = ToolStreamIssue;
 export type LoopIssueAggregate = NessiIssue;
 
 export type LoopTurnAggregate = {
+  /** Tool recovery without a provider request. */
+  resumed?: true;
   message: AssistantMessage;
   usage?: Usage;
   stopReason?: AssistantMessage["stopReason"];
@@ -148,6 +151,8 @@ export type LoopTimingAggregate = {
 };
 
 export type LoopAggregate = {
+  /** Included in usage, separate from the assistant turns. */
+  compactions?: CompactionReport[];
   turns: LoopTurnAggregate[];
   usage?: Usage;
   timing?: LoopTimingAggregate;
@@ -251,11 +256,16 @@ export type NessiOptions = {
    */
   input?: Input;
   provider: Provider;
-  systemPrompt: string;
+  systemPrompt?: string;
   /** Static tools or a resolver evaluated once before every provider turn. */
   tools?: Tool[] | ToolResolver;
   store: SessionStore;
-  compact?: CompactFn;
+  /** Off by default. Resolve summary settings only when there is a safe prefix to summarize. */
+  compaction?: Compaction;
+  /** Fraction of the window reserved for input before automatic compaction. Default 0.85. */
+  compactionThreshold?: number | false;
+  /** Send an ephemeral runtime snapshot to the model. */
+  meter?: boolean | Partial<Record<"context" | "usage" | "cost" | "elapsed" | "turns", boolean>>;
   /** Supplies pending steering messages at safe loop boundaries. */
   steering?: SteeringFn;
   /** Provider turns per user prompt. Applying steering starts a fresh prompt budget. */
@@ -348,51 +358,74 @@ export type StructuredResult<TOutput> = {
 export type StoreEntry = {
   seq: number;
   kind: "message" | "summary";
+  /** Stable, session-local handle for a completed tool result. Never use a provider call ID. */
+  ref?: string;
+  hidden?: boolean;
+  /** A user message added by steer(), within the current task. */
+  steering?: true;
+  /** Exact task and steering messages retained by an intra-task summary. */
+  retained?: UserMessage[];
   message: Message;
 }
+export type AppendOptions = Partial<Omit<StoreEntry, "message">>;
 
 export type SessionStore = {
+  /** Active entries from the last summary onward, filtered for the current principal. */
   load(): Promise<StoreEntry[]>;
+  /** Persist visibility only, after rechecking session ownership. Keep the original value. */
+  setResultHidden?(ref: string, hidden: boolean): Promise<void>;
   /**
    * Optional. Atomically change started from false to true for this call on the latest
    * assistant response. Parallel calls can update sibling marks concurrently. Preserve
    * those updates, reject missing or already started calls, and resolve only after commit.
    */
   markToolStarted?(callId: string): Promise<void>;
-  append(message: Message, opts?: { seq?: number; kind?: "message" | "summary" }): Promise<void>;
+  append(message: Message, opts?: AppendOptions): Promise<void>;
 }
 
 // ----------------------------------------------------------------------------
 // 6. Compaction
 // ----------------------------------------------------------------------------
 
-export type CompactFn = (ctx: CompactContext) => null | Promise<void>;
-
-export type CompactContext = {
-  entries: StoreEntry[];
-  store: SessionStore;
+export type CompactionReason = "manual" | "automatic" | "overflow" | "agent";
+export type CompactContext = LoopEventFields & {
   provider: Provider;
-  usage: Usage;
-  force: boolean;
-  /** Estimated fill ratio (estimatedTokens / contextWindow). Only set when contextWindow is known. */
+  reason: CompactionReason;
+  signal: AbortSignal;
+  estimatedTokens: number;
   fillRatio?: number;
-  /** Aborted when the surrounding loop or compact() run is aborted. Pass it to provider calls. */
-  signal?: AbortSignal;
-  /** The loop's `reasoningEffort`, to forward to provider calls if the compaction should use it. */
+  /** Untrusted suggestion from the model. */
+  focus?: string;
+};
+export type SummarySettings = {
+  provider?: Provider;
+  /** Reject longer summaries before writing to a size-limited store. Measured in UTF-16 code units. */
+  maxChars?: number;
+  /** Extra instructions for the summarizer only. */
+  prompt?: string;
   reasoningEffort?: ReasoningEffort;
-  /** The loop's `extraBody`, to forward to provider calls if the compaction should use it. */
   extraBody?: Record<string, unknown>;
-}
+  maxOutputTokens?: number;
+};
+export type Compaction = boolean | ((ctx: CompactContext) => SummarySettings | Promise<SummarySettings>);
+export type CompactionReport = {
+  reason: CompactionReason;
+  applied: boolean;
+  requested: boolean;
+  usage?: Usage;
+  through: number;
+};
+type CompactionEvent =
+  | (LoopEventFields & { type: "compaction_start"; reason: CompactionReason })
+  | (LoopEventFields & { type: "compaction_end"; summary?: string } & CompactionReport);
 
 export type CompactOptions = {
   agentId?: string;
-  /** Correlates every event emitted by one standalone compact() run. Generated when omitted. */
   loopId?: string;
   store: SessionStore;
   provider: Provider;
-  compact: CompactFn;
-  usage?: Usage;
-  force?: boolean;
+  compaction?: Compaction;
+  maxToolResultChars?: number;
   signal?: AbortSignal;
 }
 
@@ -400,15 +433,14 @@ export type CompactResult = {
   applied: boolean;
   entriesBefore: number;
   entriesAfter: number;
-  forced: boolean;
+  usage?: Usage;
 }
 
 export type CompactDoneReason = "stop" | "error" | "aborted";
 
 export type CompactEvent =
   | (LoopEventFields & { type: "loop_start" })
-  | (LoopEventFields & { type: "compaction_start" })
-  | (LoopEventFields & { type: "compaction_end" })
+  | CompactionEvent
   | (LoopEventFields & { type: "issue"; issue: NessiIssue })
   | (LoopEventFields & { type: "loop_end"; reason: CompactDoneReason; result: CompactResult });
 

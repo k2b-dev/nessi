@@ -2,7 +2,7 @@ import type { AssistantContentBlock, LoopToolCallAggregate, OutboundEvent, Sessi
 import type { LoopEvents, TurnContext, TurnIssues } from "./loop-events.js";
 import type { Actions } from "./actions.js";
 import { cachedToolSpec } from "./tools.js";
-import { isMalformedCallId, malformedCallResult, NOT_RETURNED_TOOL_RESULT } from "./utils.js";
+import { createLoopId, isMalformedCallId, malformedCallResult, NOT_RETURNED_TOOL_RESULT } from "./utils.js";
 import { executeTool, toolExecutionIssue } from "./tool-execution.js";
 
 export type ToolSnapshot = {
@@ -104,9 +104,12 @@ export function createToolRunner(
 ) {
   const { agentId, loopId, timing, recordIssue, recordAssistantTurn, issueEvent } = log;
 
+  const appendResult = (message: ToolResultMessage) =>
+    store.append(message, message.isError ? undefined : { ref: createLoopId() });
+
   async function* executeToolCall(
     call: ToolCallBlock, snapshot: ToolSnapshot, turnCtx: TurnContext, update: UpdateAggregateToolCall,
-    issues: TurnIssues, runSignal = signal, write = (result: ToolResultMessage) => store.append(result),
+    issues: TurnIssues, runSignal = signal, write = appendResult,
   ): AsyncGenerator<OutboundEvent> {
     const fields = { agentId, loopId, ...turnCtx, callId: call.id, name: call.name };
     runSignal.throwIfAborted();
@@ -157,7 +160,7 @@ export function createToolRunner(
       if (index > 0) await finished[index - 1]!.promise;
       // After the group ended early, a late call does not change the history any more.
       groupSignal.throwIfAborted();
-      await store.append(message);
+      await appendResult(message);
     };
     const running = new Map<number, { events: AsyncGenerator<OutboundEvent>; step: Promise<Step> }>();
     const advance = (index: number, events: AsyncGenerator<OutboundEvent>): Promise<Step> =>
@@ -293,7 +296,7 @@ export function createToolRunner(
     // Only the work of this invocation contributes to usage and timing.
     const aggregate = pending.map(call => ({ callId: call.id, name: call.name, args: call.args }));
     const issues: TurnIssues = { issues: [], toolIssues: [] };
-    recordAssistantTurn(message, undefined, aggregate, issues.issues, issues.toolIssues);
+    recordAssistantTurn(message, undefined, aggregate, issues.issues, issues.toolIssues, true);
     yield { type: "turn_start", agentId, loopId, ...turnCtx, resumed: true };
     try {
       return yield* runCalls(pending.map(call => [call]), snapshot, turnCtx, aggregate, issues, { uncertain, terminal }, stopReason === "max_tokens");

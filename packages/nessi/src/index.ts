@@ -58,6 +58,8 @@ export type {
   ToolStreamIssueReason,
   ToolHistoricalResultIssue,
   Usage,
+  UsageCost,
+  CostReader,
   // Tools
   ToolDefinition,
   HistoricalToolResultContext,
@@ -74,9 +76,13 @@ export type {
   ResponseFormat,
   // Store
   StoreEntry,
+  AppendOptions,
   SessionStore,
   // Compaction
-  CompactFn,
+  Compaction,
+  CompactionReason,
+  CompactionReport,
+  SummarySettings,
   CompactContext,
   CompactOptions,
   CompactResult,

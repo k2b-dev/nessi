@@ -78,6 +78,8 @@ export type {
   TimeoutIssue,
   TransportReport,
   Usage,
+  UsageCost,
+  CostReader,
   UserMessage,
   OpenAICompat,
   OpenAICompatibleConfig,

@@ -230,7 +230,7 @@ After `compaction_start`, Nessi emits `compaction_end` even when the compaction
 operation fails; the failure is reported as `issue` before the final `loop_end`.
 
 ```ts
-for await (const event of compact({ store, provider, compact: compactFn })) {
+for await (const event of compact({ store, provider })) {
   switch (event.type) {
     case "loop_start":
       break;
@@ -258,15 +258,22 @@ type Usage = {
   output: number;
   total: number;
   cacheRead?: number;
+  cacheWrite?: number;
   reasoning?: number;
+  cost?: { amount: number; currency: string };
 };
 ```
 
-`input` counts every prompt token, including cached ones. `cacheRead` is the
-part of `input` the endpoint read from its prompt cache
-(`prompt_tokens_details.cached_tokens`). `reasoning` is the part of `output`
-the model spent on reasoning (`completion_tokens_details.reasoning_tokens`). nessi does not price usage; apply
-prices in the application.
+`input` includes tokens read from the prompt cache (`cacheRead`) and written
+to it (`cacheWrite`). `reasoning` is part of `output`. Keep missing counts
+unknown. Apply separate cache rates only to the corresponding share of input.
+
+Chat, System One and file transcription accept an optional synchronous
+`readCost` callback. Map the raw `usage` object to an amount in major currency
+units and a currency string, or return `undefined`. Read `usage.cost` for chat
+and decisions and `result.cost` for files. Zero is valid. An aggregate omits
+cost if a turn lacks a price or the currencies differ. Keep pricing rules and
+currency conversion in the application.
 
 A `usage` event without `finishReason` is an interim count; the final one
 carries the finish reason. Replace the previous count for that request.
@@ -311,9 +318,19 @@ tool calls stay unanswered in the store. A later loop without `input` resumes
 calls of a completed answer, for example one waiting for approval, but never
 calls from an answer that was aborted while being generated
 (`stopReason: "interrupted"`) or cut off (`"max_tokens"`). See [recovery and approvals](tools-and-errors.md#recovery-and-approvals)
-for the replay rules and the optional start marker. A `compact` function
-receives `ctx.signal`. Check for a complete, nonempty summary before writing
-to an external database.
+for the replay rules and the optional start marker. In 3.0, use `compaction: true` or a resolver such as
+`compaction: async ({ agentId, signal }) => ({ provider, prompt: await getPrompt(agentId, signal) })`.
+Nessi calls it only at a safe boundary. Use `compactionThreshold: 0.75` to
+change the default of 0.85. Use `false` to disable the threshold.
+Check `compaction_end.applied` before displaying success. A summary uses a
+separate model request. The loop aggregate already includes its usage.
+The summary uses the provider’s default reasoning settings. Override them
+with `reasoningEffort` in the resolver. The default output budget is 1,024
+tokens or a quarter of the context window, whichever is smaller. Set
+`maxChars` to reject oversized summaries before storage.
+A standalone run reports usage in `loop_end.result.usage`. Persist new
+assistant summaries atomically with the checkpoint sequence and retained
+user messages. Preserve originals for recovery.
 
 Use `reasoningEffort` to control reasoning: `"none"` for simple calls where reasoning would spend the output budget, or a level such as `"low"` or `"high"`. The value passes through unchanged and works on provider defaults, single calls and root loops; a call value wins. `extraBody` adds request fields Nessi does not model. Root `nessi()` accepts the same generation controls:
 

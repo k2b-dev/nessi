@@ -382,3 +382,35 @@ const provider = openAICompatible({
 ```
 
 The browser can receive text chunks or server-sent events from your own backend without seeing provider credentials.
+
+## Optional built-ins in 3.0
+
+```ts
+import { nessi, memoryStore, type Tool, type Provider } from "@k2b/nessi";
+import { getTime, context, toolDiscovery } from "@k2b/nessi/tools";
+
+function agent(provider: Provider, authorized: () => Promise<Tool[]>, input: string) {
+  return nessi({
+    provider, store: memoryStore(), input,
+    tools: async () => [getTime(), context(), ...toolDiscovery(await authorized())],
+    compaction: true, maxToolResultChars: 4000, maxTurns: 8,
+    meter: { context: true, turns: true },
+  });
+}
+```
+
+Only register tools the application needs. `get_time` defaults to UTC.
+`search_tools` searches names and descriptions. `load_tools` enables tools on
+subsequent turns while a successful load remains in active history. The
+current authorized catalog still controls eligibility. Keep approval checks.
+
+`context` lists completed results, reads slices, hides and restores results
+and can request a summary. Use `context({ compact: false })` for read and
+visibility controls alone. Hiding keeps the original accessible. Reads honor
+historical projections and accept only refs in the active, authorized session.
+A durable store must persist the result ref and implement `setResultHidden`.
+Do not use model-visible references as access tokens.
+
+The meter adds an ephemeral message at the end of the provider request.
+Configure `context`, `turns`, `elapsed`, `usage` and `cost` individually.
+Enforce limits outside the model. Never rely on model-generated approval.

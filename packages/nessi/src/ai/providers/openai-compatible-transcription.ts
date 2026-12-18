@@ -1,8 +1,11 @@
+import { reportedCost } from "../shared/usage.js";
+import type { CostReader } from "../types.js";
 import { endpointURL } from "../shared/request-options.js";
 import { assertHeaderValues, formatConnectionError, normalizeHttpError } from "../shared/errors.js";
 import type { TranscriptionProvider } from "../transcription.js";
 
 export type OpenAICompatibleTranscriptionOptions = {
+  readCost?: CostReader;
   baseURL: string;
   apiKey?: string;
   headers?: Record<string, string>;
@@ -68,7 +71,8 @@ export const openAICompatibleTranscription = (
         || !("text" in payload) || typeof payload.text !== "string") {
         throw new Error(`${name} returned a transcription without a string text field.`);
       }
-      return { text: payload.text };
+      const cost = reportedCost("usage" in payload ? payload.usage : undefined, options.readCost);
+      return { text: payload.text, ...(cost && { cost }) };
     },
   };
 };

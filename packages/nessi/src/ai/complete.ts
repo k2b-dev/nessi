@@ -22,6 +22,7 @@ export async function collectCompletion(
   provider: Pick<Provider, "model" | "stream"> & { name?: string },
   request: GenerateRequest,
   onUsage?: (usage: Usage) => void,
+  requireFinish = false,
 ): Promise<GenerateResult> {
   let usage: Usage | undefined;
   let finishReason: GenerateResult["finishReason"] | undefined;
@@ -70,6 +71,7 @@ export async function collectCompletion(
   if (malformed !== undefined) {
     throw new ProviderError(malformed, { usage, kind: "provider_error", retryable: true, code: "malformed_tool_call" });
   }
+  if (requireFinish && !finishReason) throw Error("Summary stream ended without a finish reason");
   finishReason ??= content.some(block => block.type === "tool_call") ? "tool_use" : "stop";
   return {
     message: buildAssistantMessageFromContent(provider.model, content, usage, finishReason, provider.name),

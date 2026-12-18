@@ -4,6 +4,7 @@
 
 import type {
   LoopAggregate,
+  CompactionReport,
   LoopIssueAggregate,
   LoopTimingAggregate,
   LoopToolCallAggregate,
@@ -13,20 +14,28 @@ import type {
 } from "./types.js";
 
 export const cloneUsage = (usage: Usage | undefined): Usage | undefined =>
-  usage ? { ...usage } : undefined;
+  usage ? { ...usage, ...(usage.cost && { cost: { ...usage.cost } }) } : undefined;
 
 export const mergeUsage = (left: Usage | undefined, right: Usage | undefined): Usage | undefined => {
   if (!right) return cloneUsage(left);
+  if (!left) return cloneUsage(right);
   const next: Usage = {
-    input: (left?.input ?? 0) + right.input,
-    output: (left?.output ?? 0) + right.output,
-    total: (left?.total ?? 0) + right.total,
+    input: left.input + right.input,
+    output: left.output + right.output,
+    total: left.total + right.total,
   };
-  if (left?.cacheRead !== undefined || right.cacheRead !== undefined) {
-    next.cacheRead = (left?.cacheRead ?? 0) + (right.cacheRead ?? 0);
+  if (left.cacheRead !== undefined || right.cacheRead !== undefined) {
+    next.cacheRead = (left.cacheRead ?? 0) + (right.cacheRead ?? 0);
   }
-  if (left?.reasoning !== undefined || right.reasoning !== undefined) {
-    next.reasoning = (left?.reasoning ?? 0) + (right.reasoning ?? 0);
+  if (left.cacheWrite !== undefined || right.cacheWrite !== undefined) {
+    next.cacheWrite = (left.cacheWrite ?? 0) + (right.cacheWrite ?? 0);
+  }
+  if (left.cost && right.cost && left.cost.currency === right.cost.currency) {
+    const amount = left.cost.amount + right.cost.amount;
+    if (Number.isFinite(amount)) next.cost = { amount, currency: left.cost.currency };
+  }
+  if (left.reasoning !== undefined || right.reasoning !== undefined) {
+    next.reasoning = (left.reasoning ?? 0) + (right.reasoning ?? 0);
   }
   return next;
 }
@@ -96,6 +105,7 @@ const cloneTurn = (turn: LoopTurnAggregate): LoopTurnAggregate => ({
 export const aggregateFromTurns = (
   turns: LoopTurnAggregate[],
   loopIssues: LoopIssueAggregate[] = [],
+  compactions: CompactionReport[] = [],
 ): LoopAggregate => {
   const clonedTurns = turns.map(cloneTurn);
   const issues = loopIssues.length > 0
@@ -104,9 +114,12 @@ export const aggregateFromTurns = (
   const toolIssues = issues.filter((issue): issue is LoopToolIssueAggregate =>
     issue.kind === "malformed_tool_call" || issue.kind === "cancelled_tool_call",
   );
-  const usage = clonedTurns.reduce((mergedUsage, turn) => mergeUsage(mergedUsage, turn.usage), undefined as Usage | undefined);
+  const requests = [...clonedTurns.filter(t => !t.resumed), ...compactions.filter(c => c.requested)];
+  const usage = requests.reduce((mergedUsage, turn) => mergeUsage(mergedUsage, turn.usage), undefined as Usage | undefined);
+  if (usage?.cost && requests.some(turn => !turn.usage)) delete usage.cost;
   return {
     turns: clonedTurns,
+    ...copyCompactions(compactions),
     usage,
     issueCount: issues.length,
     issues: issues.map(cloneIssue),
@@ -129,6 +142,7 @@ export const cloneLoopAggregate = (aggregate: LoopAggregate): LoopAggregate => {
   const toolIssues = toolIssuesFromAggregate(aggregate);
   return {
     turns,
+    ...copyCompactions(aggregate.compactions),
     usage: cloneUsage(aggregate.usage),
     ...(aggregate.timing ? { timing: cloneTiming(aggregate.timing) } : {}),
     issueCount: aggregate.issueCount ?? issues.length,
@@ -152,7 +166,12 @@ export const mergeLoopAggregates = (
   const merged = aggregateFromTurns(
     [...left.turns, ...right.turns],
     [...issuesFromAggregate(left), ...issuesFromAggregate(right)],
+    [...(left.compactions ?? []), ...(right.compactions ?? [])],
   );
   const timing = mergeTiming(left.timing, right.timing, merged.usage);
   return timing ? { ...merged, timing } : merged;
+}
+
+function copyCompactions(items?: CompactionReport[]) {
+  return items?.length ? { compactions: items.map(item => ({ ...item, usage: cloneUsage(item.usage) })) } : {};
 }

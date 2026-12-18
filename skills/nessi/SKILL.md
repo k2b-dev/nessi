@@ -5,7 +5,7 @@ description: "Build applications with the @k2b/nessi TypeScript library. Use for
 
 # @k2b/nessi Consumer Skill
 
-Use this skill to help someone build software on top of `@k2b/nessi`. These examples target the public 2.x API. Do not drift into repository-maintainer work unless the user explicitly asks to change nessi itself.
+Use this skill to help someone build software on top of `@k2b/nessi`. These examples target the 3.0 API. Do not drift into repository-maintainer work unless the user explicitly asks to change nessi itself.
 
 `@k2b/nessi` replaces the deprecated `@valentinkolb/nessi` package. Check the installed version and review the package migration notes before
 upgrading persisted sessions.
@@ -50,12 +50,14 @@ Read only the references needed for the task:
 - Treat `event.aggregate.timing.totalElapsedMs` as generation plus active tool execution time; it intentionally excludes `actionWaitMs` for approval/client-tool waits. Use `timing.generationMs` for output-token throughput via `timing.outputTokensPerSecond`.
 - For `nessi.structured()`, require a Zod `output` schema and return `result.output`; use `result.structuredMeta` and `result.aggregate` for diagnostics. It takes no tools; use `nessi()` for tool work.
 - For provider-only structured output, pass `responseFormat` to `complete(provider, request)` only when the user explicitly needs the low-level provider request. Prefer `nessi.structured()` for consumer code that needs validated typed output.
-- For standalone `compact()` loops, use the same `loopId` grouping pattern and handle `loop_start`, `compaction_start`, `compaction_end`, `issue`, and `loop_end`.
+- For 3.0, use `compaction: true` or a settings resolver. Preserve `seq`, `retained`, `steering`, `ref` and `hidden` in durable stores. The 2.x `compact: fn` option is removed. For standalone `compact()` loops, use the same `loopId` grouping pattern and handle `loop_start`, `compaction_start`, `compaction_end`, `issue`, and `loop_end`.
 - Treat `issue.kind === "malformed_tool_call"` and `issue.kind === "cancelled_tool_call"` as pre-execution stream issues. They mean no executable tool call exists for that pending provider start.
 - Treat `tool_execution_start` / `tool_execution_end` as Nessi's tool-runtime attempt boundary. `tool_action_request` is the event that asks the app for approval or client-side tool output.
-- Pass `tools` as an array for a fixed toolset or as `() => Tool[] | Promise<Tool[]>` when application state controls availability. Nessi resolves one copied snapshot per provider turn and uses it for both advertised schemas and execution; changes become visible on the next turn. Keep persistence, discovery, authorization, and cleanup in the application.
+- Import optional `getTime()`, `context()` and `toolDiscovery(catalog)` from `@k2b/nessi/tools`. See [the tool guide](references/tools-and-errors.md). Set `meter` only for data the provider may see.
+- Pass `tools` as an array for a fixed toolset or as `() => Tool[] | Promise<Tool[]>` when application state controls availability. Nessi resolves one copied snapshot per provider turn and uses it for both advertised schemas and execution; changes become visible on the next turn. Keep persistence, catalog authorization, and cleanup in the application.
 - Persist complete calls and results. Require idempotency for `replay: "safe"`. For unsafe approvals that survive worker restarts, see `references/tools-and-errors.md` before implementing the store.
 - Treat `usage` events as snapshots per `turnId`. Each `loop_end.aggregate.usage` covers only that invocation, including any reported usage on failure.
+- Count `cacheRead` and `cacheWrite` within input and `reasoning` within output. Use `readCost` only with a documented field and unit. Keep estimates separate from reported prices.
 - Use `ctx.callId` inside server tools when execution or audit records must correlate with the provider tool call. The field is optional in the public type for compatibility but populated by normal and resumed Nessi execution.
 - Use a tool's optional `toHistoricalResult({ input, output, callId })` when full output is needed in the current loop but a smaller tool-specific representation is sufficient in later loops. Nessi persists both values and derives the historical value only once.
 - Keep the same `loopId` when resuming an originating loop so provider calls continue receiving full tool results. Different loop IDs receive persisted historical values; legacy results without one remain full.

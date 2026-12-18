@@ -48,6 +48,12 @@
       "prompt": "Route support tickets with Clef Flash through Cortecs. Keep the triage function usable with a self-hosted System One endpoint. Return urgency, team and severity.",
       "expected_output": "Use systemOneDecision with the Cortecs /v1 base URL and a server-side key. Accept a DecisionProvider in the triage function and call decide once with state, a timeout and noul, choice and score questions. Change only the model and endpoint configuration when switching servers. Read typed answers and usage.",
       "files": []
+    },
+    {
+      "id": 9,
+      "prompt": "On Nessi 3, give an agent a clock, dynamic tool discovery and reversible context controls. Load summary instructions from the database only when needed. Report actual costs.",
+      "expected_output": "Import getTime, context and toolDiscovery from @k2b/nessi/tools and spread discovery over an authorized catalog. Use an async compaction resolver returning a prompt and optional provider. Check compaction_end.applied and read loop_end.aggregate.usage.cost once. Explain unavailable costs and why hiding a result never revokes access.",
+      "files": []
     }
   ]
 }

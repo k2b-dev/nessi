@@ -1,6 +1,7 @@
 # @k2b/nessi
 
-Minimal agent loop and provider adapters for TypeScript.
+Minimal agent loop and provider adapters for TypeScript. This guide targets 3.0.
+See [Upgrading from 2.x](#upgrading-from-2x) for breaking changes.
 
 Use the package root for the managed `nessi()` loop with tools, storage, and loop metadata. Use `@k2b/nessi/ai` when an app only needs provider calls through one normalized message and stream API.
 
@@ -461,6 +462,33 @@ and validate the arguments against the tool schema before acting. Previews are o
 block and issue sequence stays unchanged. `complete()` ignores previews;
 `nessi.structured()` does not enable them.
 
+### Usage and reported costs
+
+Keep the last `usage` snapshot per request. `input` already includes
+`cacheRead` and `cacheWrite`, and `output` includes `reasoning`. A missing
+breakdown means the endpoint did not supply a usable count. Avoid adding
+these fields to the totals a second time.
+
+If your gateway reports a price, pass a synchronous `readCost` function
+to `openAICompatible`, `systemOneDecision`, or `openAICompatibleTranscription`.
+It receives the raw `usage` object for each snapshot. For a gateway that
+reports euro cents in `usage.amount_cents`, use this mapping.
+
+```ts
+import type { CostReader } from "@k2b/nessi/ai";
+
+const readCost: CostReader = (usage) =>
+  typeof usage.amount_cents === "number"
+    ? { amount: usage.amount_cents / 100, currency: "EUR" }
+    : undefined;
+```
+
+Chat and decision results expose `usage.cost`. File transcription exposes
+`result.cost` directly. Zero is a valid amount. A missing or invalid amount,
+a blank currency, or a reader that throws leaves the price unknown.
+Loop aggregates include a price only when all model requests report one in the same
+currency. The application owns the field mapping, units, and any rates used for estimates.
+
 ## Upgrading from 1.3.x
 
 - Keep `loopId` for logical correlation. Treat `turnId` as opaque and unique
@@ -499,16 +527,131 @@ block and issue sequence stays unchanged. `complete()` ignores previews;
 - Remove the unused `compat.requiresAssistantAfterToolResult` option.
   `nessi.structured()` takes an output schema and no tools.
 
+## Upgrading from 2.x
+
+- Replace `compact: fn` and the `CompactFn` type with `compaction: true` or a
+  settings resolver. Remove `force` and `usage` from standalone `compact()` calls.
+  The resolver no longer writes to the store. Move database work into the store adapter.
+- Persist the new [store fields](#store-contract-for-context-management) before
+  enabling compaction or the context tool. Existing message histories remain readable.
+- `systemPrompt` is optional. Nessi passes it through unchanged.
+  None of the built-ins, automatic summaries or runtime information are on by default.
+- Include the summarizer’s usage when enforcing budgets. The loop aggregate already
+  includes it. Only add the standalone operation’s usage separately.
+
+## Built-in tools
+
+```ts
+import { memoryStore, nessi, type Provider, type Tool } from "@k2b/nessi";
+import { context, getTime, toolDiscovery } from "@k2b/nessi/tools";
+
+function start(provider: Provider, catalog: Tool[], input: string) {
+  return nessi({
+    provider, input, store: memoryStore(),
+    tools: [getTime(), context(), ...toolDiscovery(catalog)],
+    maxTurns: 8,
+    maxToolResultChars: 4000,
+    compaction: true,
+    meter: { context: true, turns: true },
+  });
+}
+```
+
+- `getTime({ timeZone: "Europe/Berlin" })` exposes `get_time`. UTC is the default.
+- `context()` exposes one tool with `list`, `read`, `hide`, `restore` and,
+  when enabled, `compact`. Pass `context({ compact: false })` to disable requests
+  from the model while keeping automatic compaction. A compact request can
+  suggest a focus. Treat it as untrusted input.
+- `toolDiscovery(catalog)` exposes `search_tools` and `load_tools`. Search returns
+  at most 20 names and descriptions. Loaded tools appear on the next turn
+  while their successful load is in active history. Pass only authorized tools.
+  For changing permissions, rebuild the catalog in your per-turn tool resolver.
+  Check permissions again inside each operation. Approval and replay rules still apply.
+
+`context` lists up to 30 successful results per page. Use its opaque `ref`
+to read a slice by character offset and limit (up to 4,000 UTF-16 code units).
+Reads respect historical projections. A later loop sees a reference in place
+of each retrieved excerpt and can request a fresh read. Hiding replaces the provider-facing result
+with a marker while keeping the tool call and original value. The model can still
+read hidden values. Never use hiding to revoke access or erase sensitive data.
+Earlier messages can contain copies of the same information.
+
+`meter: true` appends an ephemeral status message to each model request.
+Choose individual fields with `context`, `usage`, `cost`, `elapsed` and `turns`.
+Context size is an estimate. Cost requires reported prices in one currency.
+The meter leaves the store and system prompt unchanged. Budget enforcement
+belongs to the application. Changes to tool schemas or earlier results can
+invalidate a provider's prompt cache.
+
 ## Compaction
 
-Return `null` to skip, or return the promise that writes the summary. Pass
-`ctx.signal` to the summarizer. Check for `finishReason === "stop"` and
-nonempty summary text before replacing history. The supplied
-`ctx.store.append(message, { kind: "summary", seq })` rejects empty and
-incomplete summaries. If your application writes directly to a database,
-enforce those checks there. Honor cancellation in the callback. A draining
-loop waits for the operation to settle before reporting its end. Routine failures emit an issue and keep the
-current history. Overflow permits one forced compaction and retry.
+Set `compaction: true` to use the current provider and Nessi's summary instructions.
+The default threshold is 85% of the context window. Set `compactionThreshold`
+to a fraction in (0, 1] or `false` to disable the threshold. When compaction
+is enabled, an overflow can trigger one retry after a successful summary.
+Overflow recovery includes older complete tool batches in the current task.
+It can retry a summary at the same checkpoint once after a transient provider
+failure with no requested delay. The agent can request compaction through
+`context()` at a tool batch boundary.
+
+For settings from a database, provide a synchronous or asynchronous resolver.
+Nessi calls it only when there is a prefix to summarize.
+
+```ts
+import { compact, type Compaction, type Provider, type SessionStore } from "@k2b/nessi";
+
+function summarize(store: SessionStore, provider: Provider,
+  getPrompt: (agentId: string, signal: AbortSignal) => Promise<string>) {
+  const compaction: Compaction = async ({ agentId, signal }) => ({
+    prompt: await getPrompt(agentId, signal),
+    maxOutputTokens: 1024,
+  });
+  return compact({ store, provider, compaction });
+}
+```
+
+Iterate the returned loop to run it. The same resolver works in `nessi()`.
+It can return a different `provider`, additional `prompt` guidance, `reasoningEffort`,
+`extraBody`, `maxOutputTokens` and `maxChars`. The output budget defaults to
+1,024 tokens, capped at a quarter of the model window when known. A summary
+uses the provider's reasoning defaults unless the resolver overrides them.
+Reasoning may consume output tokens. Raise the budget or reduce reasoning
+if summaries end early. Set `maxChars` to reject a summary before storage
+when its text exceeds a limit in UTF-16 code units. The resolver receives `reason` (`manual`,
+`automatic`, `agent` or `overflow`), the current provider, identifiers,
+`signal`, estimated input size and optional fill ratio and focus.
+
+Nessi summarizes earlier exchanges without tools. During a long task it can
+also summarize complete tool batches while preserving the original request,
+steering and newest batch. The transcript excludes hidden reasoning and file
+bodies. Large results and, if necessary, the middle of the transcript may be
+omitted to fit the estimated window. A summary is lossy and may contain
+untrusted data. Keep originals and verify important facts before acting.
+
+Only a shorter, nonempty text summary with a normal finish can replace the
+active prefix. Check `compaction_end.applied` before showing success. The event
+includes the checkpoint sequence (`through`), reason, optional summary and
+reported usage. `loop_end.aggregate.compactions` tracks attempts without
+adding assistant turns. Standalone `compact({ store, provider })` reports
+`loop_end.result`, including `applied` and `usage`. A failed automatic summary
+emits an issue and keeps the previous context. A failed overflow recovery
+ends with `context_overflow`.
+
+### Store contract for context management
+
+Keep one writer per session or reject stale checkpoints transactionally.
+Return authorized active entries from `load()`, beginning at the latest
+summary. Preserve the metadata supplied in `append(message, options)`.
+
+- For a summary, atomically store the assistant message and `options.retained`
+  at `options.seq`. At an equal sequence the summary follows the original.
+  Keep all newer entries. Preserve `options.steering` on user messages.
+  Retained user inputs may include files. Apply the same access and retention rules.
+- Persist `options.ref` on tool results. Provide `setResultHidden(ref, hidden)`
+  for visibility changes and return `hidden` on subsequent loads. Scope references
+  to the session. A provider call ID can repeat in later responses.
+- `memoryStore().history()` includes the original messages and summaries.
+  `load()` returns the active view. Existing replay and approval rules apply.
 
 ## Provider timeouts
 
@@ -835,6 +978,9 @@ import { systemOneDecision } from "@k2b/nessi/ai/providers/systemone-decision";
 ```txt
 @k2b/nessi
   Agent loop, structured task helper, tools, stores, compaction, shared types
+
+@k2b/nessi/tools
+  Optional clock, context management and discovery tools
 
 @k2b/nessi/ai
   Provider factories, provider types, complete(), stream(), responseFormat, transcribe()
