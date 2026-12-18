@@ -1,0 +1,1254 @@
+import "./browser";
+import { Prose } from "@k2b/ui/v2";
+import "@k2b/ui/v2.css";
+import {
+  Settings,
+  AudioLines,
+  BookOpen,
+  ChevronDown,
+  ChevronRight,
+  Clock3,
+  Cloud,
+  Copy,
+  GitBranch,
+  HardDrive,
+  Info,
+  Layers,
+  MessageSquare,
+  Mic,
+  Pencil,
+  Play,
+  Plug2,
+  Plus,
+  Search,
+  Server,
+  Square,
+  WandSparkles,
+  Workflow,
+  X,
+} from "lucide-solid";
+import { createEffect, createMemo, createSignal, For, Show, onCleanup, onMount } from "solid-js";
+import { createStore } from "solid-js/store";
+import { render } from "solid-js/web";
+import {
+  catalogSchema,
+  inputTokens,
+  modes,
+  maxChars,
+  maxOutputTokens,
+  summaryLimit,
+  protocol,
+  requestSchema,
+  directFields,
+  defaultSystem,
+  defaultCompaction,
+  limitsFor,
+  values,
+  type Run,
+  type Protocol,
+  type Model,
+  type Mode,
+  type Kind,
+} from "../models";
+import { demo, descriptions, initialKind, labels, modeFor, options, type Connection } from "./playground";
+import { workspace } from "./session";
+import { conversation, type Session, type Turn } from "./stream";
+import {
+  docs,
+  repo,
+  Details,
+  dialogs,
+  duration,
+  euro,
+  priceLabel,
+  GitHub,
+  IconButton,
+  Mark,
+  Note,
+  Option,
+  Source,
+  speed,
+} from "./controls";
+import { AddProvider, Policies, protocols } from "./providers";
+import { Trace, Inspector } from "./inspector";
+import { toolTokens } from "../agent";
+import { ContextSettings, General, Preferences, Prompts, type Section } from "./settings";
+import { attachmentInput, readFiles, type Attachment } from "./attachments";
+import { AgentTools, Composer, ContextMeter, FileButton, Chips } from "./composer";
+import { dictation } from "./dictation";
+import { withTranscript } from "./audio";
+import "./style.css";
+
+const catalog = catalogSchema.parse(JSON.parse(document.getElementById("demo-models")!.textContent!));
+const modesUI = {
+  generate: WandSparkles,
+  decision: GitBranch,
+  agent: Workflow,
+};
+const placeholder = {
+  generate: "Describe what you want to generate…",
+  decision: "Enter the text or data to evaluate…",
+  agent: "Ask a question or describe a task…",
+};
+function App() {
+  const { View, open, close, copy, notify } = dialogs();
+  const w = workspace(),
+    { current, prefs } = w;
+  const [reading, setReading] = createSignal<AbortController>();
+  onCleanup(() => reading()?.abort());
+  const [compacting, setCompacting] = createSignal(false);
+  const [system, setSystem] = createSignal(defaultSystem);
+  const [compactPrompt, setCompactPrompt] = createSignal(defaultCompaction);
+  const [files, setFiles] = createSignal<Attachment[]>([]);
+  const fileNames = createMemo(() =>
+    files().map((f) => ({ name: f.name, image: typeof f.body !== "string" })),
+  );
+  const voice = dictation(w);
+  const busy = () => !!w.running() || !!voice.active() || !!reading(),
+    initial = () => !current.turns.length;
+  const [kind, setKind] = createSignal(initialKind());
+  const mode = () => modeFor(kind()),
+    group = () => protocol(kind());
+  const choices = new Map<Mode, Kind>([[mode(), kind()]]);
+  const [drafts, change] = createStore<Partial<Record<Kind, ReturnType<typeof demo>>>>({});
+
+  const [maxTokens, setMax] = createSignal(maxOutputTokens);
+  const [selected, select] = createStore<Partial<Record<Protocol, string>>>({});
+  const demoModel = (key: keyof typeof catalog) =>
+    catalog[key].find((m) => m.id === selected[key]) ?? catalog[key][0];
+  const [connections, connect] = createStore<Partial<Record<Protocol, string>>>({});
+  const profile = () => w.profiles().find((c) => c.id === connections[group()] && c.group === group());
+  const model = (): Model => profile()?.model ?? demoModel(group()) ?? { id: "", name: "Add provider" };
+  const agent = () => mode() === "agent";
+  const [speechId, setSpeechId] = createSignal<string>();
+  const speechProfile = () => w.profiles().find((c) => c.id === speechId());
+  const needsSpeechChoice = () => (!speechProfile() && !catalog.audio.length) || (!!profile() && !speechId());
+  const speechModel = () => speechProfile()?.model ?? demoModel("audio");
+  const limits = () => limitsFor(model());
+  function imageRestriction() {
+    if (group() !== "chat") return "Use Agent or Generate for images.";
+    if (limits().vision) return;
+    return profile()
+      ? "Image input is off. Check Limits & capabilities in your provider settings."
+      : "Choose a model with image input to attach images.";
+  }
+  const useClock = () => limits().tools && prefs.clock;
+  const example = () => demo(agent() && !useClock() ? "chat" : kind());
+  const useTools = () => limits().tools && (prefs.clock || prefs.contextTools || prefs.discovery);
+  const [summarySelection, setSummarySelection] = createSignal<{ id: string; source?: string }>();
+  const summaryId = () => (summarySelection()?.source === profile()?.id ? summarySelection()?.id : undefined);
+  const setSummaryId = (id: string) => setSummarySelection({ id, source: profile()?.id });
+  const summaryProfiles = () =>
+    w
+      .profiles()
+      .filter(
+        (c) =>
+          c.group === "chat" &&
+          c.baseURL === profile()?.baseURL &&
+          c.id !== profile()?.id &&
+          w.keys.has(c.id),
+      );
+  const summaryProfile = () => summaryProfiles().find((c) => c.id === summaryId());
+  const summaryChoices = () =>
+    profile() ? summaryProfiles().map((c) => ({ id: c.id, name: c.alias })) : catalog.chat;
+  const summaryChoice = () => summaryChoices().find((c) => c.id === summaryId());
+  const config = createMemo(() => ({
+    clock: useClock(),
+    context: limits().tools && prefs.contextTools,
+    discovery: limits().tools && prefs.discovery,
+    meter: prefs.runtimeMeter,
+    automatic: prefs.automatic,
+    agent: limits().tools && prefs.agentCompact && prefs.contextTools,
+    threshold: prefs.threshold,
+    prompt: compactPrompt(),
+    model: summaryProfile()?.model.id ?? summaryChoice()?.id,
+  }));
+  function toggleTool(key: "clock" | "contextTools" | "discovery") {
+    const untouched = initial() && draft().prompt === example().prompt;
+    w.settings({ [key]: !prefs[key] });
+    if (untouched) edit({ prompt: example().prompt });
+  }
+  const draft = () => drafts[kind()] ?? example();
+  const edit = (fields: Partial<ReturnType<typeof demo>>) => change(kind(), { ...draft(), ...fields });
+  const output = () => (group() === "chat" ? Math.min(limits().output, maxTokens()) : maxOutputTokens);
+  const route = () => profile()?.alias ?? "Nessi demo";
+  const [validation, setValidation] = createSignal("");
+  const media = matchMedia("(prefers-color-scheme: dark)");
+  const [systemDark, setDark] = createSignal(media.matches);
+  const dark = () => (prefs.theme === "system" ? systemDark() : prefs.theme === "dark");
+  const theme = () => setDark(media.matches);
+  media.addEventListener("change", theme);
+  onCleanup(() => media.removeEventListener("change", theme));
+  createEffect(() => {
+    document.documentElement.dataset.theme = dark() ? "dark" : "light";
+    document.documentElement.classList.toggle("dark", dark());
+  });
+  let header!: HTMLElement, playground!: HTMLElement;
+  let follow = true;
+  let pendingBack = false;
+  // Follow content growth (including late Markdown layout) until the reader scrolls up.
+  let previousY = 0;
+  onMount(() => {
+    const observer = new ResizeObserver(() => {
+      if (follow && !initial()) window.scrollTo(0, document.documentElement.scrollHeight);
+    });
+    observer.observe(playground);
+    onCleanup(() => observer.disconnect());
+  });
+  createEffect(() => {
+    if (initial()) window.scrollTo(0, 0);
+  });
+  const focus = () =>
+    document.querySelector<HTMLElement>(".composer textarea")?.focus({ preventScroll: true });
+  function reset(item?: Session) {
+    if (busy()) return;
+    close();
+    setFiles([]);
+    w.start(item);
+    history.replaceState(item ? { session: item.id } : null, "");
+    follow = true;
+    if (item) requestAnimationFrame(() => window.scrollTo(0, document.documentElement.scrollHeight));
+    setValidation("");
+  }
+  function fresh() {
+    reset();
+    change(kind(), example());
+    focus();
+  }
+  function navigate(next: Kind, push = true) {
+    if (busy() || next === kind()) return;
+    if (!initial() && !draft().prompt) edit({ prompt: example().prompt });
+    if (push) history.pushState(null, "", "?mode=" + modeFor(next) + "&type=" + next);
+    reset();
+    setKind(next);
+    choices.set(mode(), next);
+  }
+  function restore() {
+    const item = w.history().find((s) => s.id === history.state?.session);
+    navigate(initialKind(), false);
+    if (item) resume(item, false);
+    else if (!initial()) fresh();
+  }
+  const back = () => {
+    if (busy()) {
+      pendingBack = true;
+      voice.cancel();
+      reading()?.abort();
+      w.stop();
+    } else restore();
+  };
+  createEffect(() => {
+    if (!busy() && pendingBack) {
+      pendingBack = false;
+      restore();
+    }
+  });
+  function scroll() {
+    header.style.setProperty("--shift", String(Math.min(1, Math.max(0, scrollY / 88))));
+    if (scrollY < previousY) follow = false;
+    if (document.documentElement.scrollHeight - window.innerHeight - scrollY < 12) follow = true;
+    previousY = scrollY;
+  }
+  onMount(() => {
+    window.addEventListener("scroll", scroll, { passive: true });
+    onCleanup(() => window.removeEventListener("scroll", scroll));
+    restore();
+    window.addEventListener("popstate", back);
+  });
+  onCleanup(() => window.removeEventListener("popstate", back));
+  function resume(item: Session, push = true) {
+    const last = item.turns.at(-1)!;
+    const target = item.connection;
+    const archivedAudio = last.request.kind === "live" || last.request.kind === "file";
+    if (
+      (!target && !catalog[protocol(last.request.kind)].some((m) => m.id === last.model.id)) ||
+      archivedAudio ||
+      (target && !w.profiles().some((c) => c.id === target && c.group === protocol(last.request.kind)))
+    ) {
+      open(
+        "Previous run",
+        () => (
+          <>
+            <Note>
+              {archivedAudio
+                ? "Saved transcript. New recordings go straight into your Agent draft."
+                : "The original connection is no longer available. This run is read-only."}
+            </Note>
+            <For each={item.turns}>
+              {(t) => (
+                <article>
+                  <div class="user">
+                    <Chips files={t.files} />
+                    {t.request.prompt}
+                  </div>
+                  <Answer turn={t} />
+                </article>
+              )}
+            </For>
+            <button
+              class="danger"
+              onClick={() => {
+                w.remove(item.id);
+                library();
+              }}
+            >
+              Delete run
+            </button>
+          </>
+        ),
+        "wide",
+      );
+      return;
+    }
+    const next = last.request.kind === "chat" ? "agent" : last.request.kind;
+    if (push && next === kind() && item.id !== current.id) history.pushState(null, "");
+    navigate(next, push);
+    reset(item);
+    connect(group(), target);
+    // Keep the demo selection independent from the model on a private gateway.
+    if (!target) select(group(), last.model.id);
+    edit({
+      prompt: "",
+      instruction: last.request.instruction,
+      criteria: last.request.criteria,
+    });
+    if (group() === "chat") setMax(last.request.maxTokens);
+  }
+  function library() {
+    open(
+      "History",
+      () => {
+        const [query, search] = createSignal("");
+        const list = () =>
+          w
+            .history()
+            .filter((s) =>
+              s.turns.some((t) =>
+                [t.request.prompt, t.text, t.model.name].join(" ").toLowerCase().includes(query()),
+              ),
+            );
+        return (
+          <>
+            <div class="searchbox">
+              <Search />
+              <input
+                type="search"
+                placeholder="Search runs on this device"
+                aria-label="Search history"
+                onInput={(e) => search(e.currentTarget.value.toLowerCase().trim())}
+              />
+            </div>
+            <div id="results">
+              <For
+                each={list()}
+                fallback={
+                  <p class="empty">
+                    {query() ? "No matches. Try a different keyword." : "No saved runs on this device."}
+                  </p>
+                }
+              >
+                {(item) => (
+                  <button class="historyrow" onClick={() => resume(item)}>
+                    <MessageSquare />
+                    <div>
+                      <strong>{item.turns[0].request.prompt}</strong>
+                      <small>
+                        {item.turns[0].model.name} · {labels[item.turns[0].request.kind]} ·{" "}
+                        {item.connection ? "Direct" : "Nessi demo"}
+                      </small>
+                    </div>
+                    <time>
+                      {new Date(item.updated).toLocaleDateString("en-GB", { month: "short", day: "numeric" })}
+                    </time>
+                    <ChevronRight />
+                  </button>
+                )}
+              </For>
+            </div>
+            <div class="historyfoot">
+              <button onClick={() => settings()}>
+                <HardDrive />
+                {prefs.local ? "On this device" : "Temporary"}
+              </button>
+              <button class="outline" onClick={fresh}>
+                <Plus />
+                New prompt
+              </button>
+            </div>
+          </>
+        );
+      },
+      "library",
+    );
+  }
+  const providers = () => settings("providers");
+  const policy = () => settings("policy");
+  const add = (saved?: Connection) => settings("providers", { saved });
+  function confirmDelete() {
+    open("Delete this session?", () => (
+      <>
+        <p>This removes the conversation from this browser.</p>
+        <div class="end">
+          <button class="outline" onClick={() => settings()}>
+            Cancel
+          </button>
+          <button
+            class="primary"
+            onClick={() => {
+              w.remove(current.id);
+              fresh();
+            }}
+          >
+            Delete session
+          </button>
+        </div>
+      </>
+    ));
+  }
+  function settings(section: Section = "general", form?: { saved?: Connection }) {
+    open(
+      "Settings",
+      () => (
+        <Preferences
+          section={section}
+          select={(s) => settings(s)}
+          close={close}
+          title={form ? (form.saved ? "Edit provider" : "Add provider") : undefined}
+        >
+          {section === "general" ? (
+            <General
+              prefs={prefs}
+              update={w.settings}
+              max={output()}
+              limit={group() === "chat" ? limits().output : undefined}
+              setMax={setMax}
+              history={library}
+              remove={initial() ? undefined : confirmDelete}
+            />
+          ) : section === "context" ? (
+            <ContextSettings
+              prefs={prefs}
+              update={w.settings}
+              models={summaryChoices()}
+              selected={summaryChoice()?.id ?? ""}
+              select={setSummaryId}
+              direct={!!profile()}
+              prompts={() => settings("prompts")}
+            />
+          ) : section === "prompts" ? (
+            <Prompts
+              system={system()}
+              compact={compactPrompt()}
+              setSystem={setSystem}
+              setCompact={setCompactPrompt}
+            />
+          ) : section === "policy" ? (
+            <Policies
+              settings={prefs}
+              profile={profile()}
+              speech={speechProfile()}
+              needsSpeechChoice={needsSpeechChoice()}
+              left={w.left()}
+              spent={w.spent()}
+              cancel={close}
+              apply={(value) => {
+                w.settings(value);
+                close();
+                setValidation("");
+              }}
+            />
+          ) : form ? (
+            <ProviderForm saved={form.saved} />
+          ) : (
+            <Providers />
+          )}
+        </Preferences>
+      ),
+      "preferences",
+    );
+  }
+  const temporary = new Set<string>();
+  function remember(list: Connection[]) {
+    w.setProfiles(list);
+    w.write(
+      "profiles",
+      list.filter((c) => !temporary.has(c.id)),
+    );
+  }
+  function selectProfile(id?: string) {
+    if (id !== connections[group()]) {
+      const useExample = (!initial() && !draft().prompt) || draft().prompt === example().prompt;
+      reset();
+      connect(group(), id);
+      if (useExample) edit({ prompt: example().prompt });
+    }
+    close();
+  }
+  function ProviderForm({ saved }: { saved?: Connection }) {
+    return (
+      <AddProvider
+        catalog={catalog}
+        model={model()}
+        group={group()}
+        saved={saved}
+        remember={!saved || !temporary.has(saved.id)}
+        cancel={providers}
+        apply={(c, key, save) => {
+          if (saved && c.id !== saved.id) {
+            // A new destination must not inherit the previous key or conversation.
+            if (profile()?.id === saved.id) reset();
+            if (connections[saved.group] === saved.id) connect(saved.group, undefined);
+            if (speechId() === saved.id) setSpeechId(undefined);
+            w.keys.delete(saved.id);
+            temporary.delete(saved.id);
+          }
+          if (save) temporary.delete(c.id);
+          else temporary.add(c.id);
+          if (key) w.keys.set(c.id, key);
+          remember([c, ...w.profiles().filter((other) => other.id !== c.id && other.id !== saved?.id)]);
+          if (c.group === "audio" || c.group === "live") {
+            setSpeechId(c.id);
+            close();
+            return;
+          }
+          if (c.group !== group()) navigate(c.group === "decision" ? "choice" : "agent");
+          selectProfile(c.id);
+        }}
+      />
+    );
+  }
+  function Providers() {
+    function provider(c: Connection) {
+      const speech = c.group === "audio" || c.group === "live";
+      const available = () => w.keys.has(c.id);
+      function choose() {
+        if (!available()) return add(c);
+        if (!speech) return selectProfile(c.id);
+        setSpeechId(c.id);
+        close();
+      }
+      return (
+        <>
+          <Option
+            title={c.alias}
+            description={
+              c.model.name +
+              " · " +
+              (c.group === "live"
+                ? "Realtime retired · Reconfigure"
+                : available()
+                  ? "Key in this tab"
+                  : "Enter API key")
+            }
+            active={(speech ? speechId() : profile()?.id) === c.id}
+            click={choose}
+          >
+            <Server />
+          </Option>
+          <div class="profile-actions">
+            <button onClick={() => add(c)}>Edit</button>
+            <button
+              onClick={() => {
+                if (profile()?.id === c.id) selectProfile();
+                if (speechId() === c.id) setSpeechId(undefined);
+                w.keys.delete(c.id);
+                temporary.delete(c.id);
+                remember(w.profiles().filter((other) => other.id !== c.id));
+              }}
+            >
+              Remove
+            </button>
+          </div>
+        </>
+      );
+    }
+    return (
+      <div class="pane-body">
+        <h3>{protocols[group()]}</h3>
+        <Show when={catalog[group()].length} fallback={<Note>Connect a provider to use Decision.</Note>}>
+          <Option
+            title="Nessi demo"
+            description="No API key needed"
+            active={!profile()}
+            click={() => selectProfile()}
+          >
+            <Cloud />
+          </Option>
+        </Show>
+        <For each={w.profiles().filter((c) => c.group === group())}>{provider}</For>
+        <div class="section">
+          <h3>Dictation</h3>
+          <small>Choose where Agent sends audio. Changing this keeps your conversation open.</small>
+          <For each={catalog.audio}>
+            {(m) => (
+              <Option
+                title={m.name}
+                description="Nessi demo · Microphone and files"
+                active={!needsSpeechChoice() && !speechProfile() && speechModel().id === m.id}
+                click={() => {
+                  select("audio", m.id);
+                  setSpeechId("demo");
+                  close();
+                }}
+              >
+                <AudioLines />
+              </Option>
+            )}
+          </For>
+          <For each={w.profiles().filter((c) => c.group === "audio" || c.group === "live")}>{provider}</For>
+        </div>
+        <Option
+          title="Add provider"
+          description="Connect directly from your browser. Nessi never stores your API key."
+          click={() => add()}
+        >
+          <Plus />
+        </Option>
+        <Note>
+          Switching chat or decision providers starts a new session. Past runs keep their original connection.
+        </Note>
+      </div>
+    );
+  }
+  async function dictate(file?: File) {
+    if (busy()) return;
+    if (needsSpeechChoice()) return providers();
+    setValidation("");
+    const original = draft().prompt;
+    const base = initial() && original === example().prompt ? "" : original;
+    const result = await voice.start(speechModel(), speechProfile(), file);
+    if (!result) return focus();
+    if (result.text) {
+      edit({ prompt: withTranscript(base, result.text) });
+      if (result.price) notify("Dictation · " + priceLabel(result.price) + " " + euro(result.price.amount));
+    }
+    if (result.error) setValidation(result.error);
+    else if (draft().prompt.length > maxChars)
+      setValidation("Shorten the message to " + maxChars + " characters before sending.");
+    focus();
+  }
+  function models() {
+    if (!model().id) return providers();
+    open("Select model", () => (
+      <>
+        <p>{route()}</p>
+        <For each={profile() ? [model()] : catalog[group()]}>
+          {(m) => (
+            <Option
+              title={m.name}
+              description={profile() ? "Custom endpoint" : "Included in demo"}
+              active={m.id === model().id}
+              click={() => {
+                if (!profile()) {
+                  const untouched = initial() && draft().prompt === example().prompt;
+                  select(group(), m.id);
+                  if (untouched) edit({ prompt: example().prompt });
+                }
+                close();
+              }}
+            >
+              <Layers />
+            </Option>
+          )}
+        </For>
+        <Option
+          title="Manage providers"
+          description="Switch connection or add your own API key"
+          click={providers}
+        >
+          <Plug2 />
+        </Option>
+      </>
+    ));
+  }
+  function drop(chosen: File[]) {
+    if (!chosen.length) return setValidation("Drop individual files here.");
+    if (!chosen.some((file) => /\.(mp3|wav|m4a)$/i.test(file.name))) return void pick(chosen);
+    if (!agent() || chosen.length !== 1)
+      return setValidation("Drop one audio file at a time in Agent to transcribe it.");
+    if (needsSpeechChoice()) return providers();
+    const file = chosen[0];
+    open("Transcribe audio?", () => (
+      <>
+        <p>
+          Send {file.name} to {speechProfile()?.alias ?? "Nessi demo"} for transcription? The transcript will
+          appear in your draft.
+        </p>
+        <div class="end">
+          <button class="outline" onClick={close}>
+            Cancel
+          </button>
+          <button
+            class="primary"
+            onClick={() => {
+              close();
+              void dictate(file);
+            }}
+          >
+            Transcribe
+          </button>
+        </div>
+      </>
+    ));
+  }
+  async function pick(chosen: File[]) {
+    if (busy()) return;
+    if (files().length + chosen.length > 3) return setValidation("Choose up to three attachments.");
+    const controller = new AbortController();
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(20000)]);
+    setReading(controller);
+    try {
+      const incoming = await readFiles(chosen, imageRestriction(), signal);
+      signal.throwIfAborted();
+      const next = [...files(), ...incoming];
+      attachmentInput(next);
+      setFiles(next);
+      setValidation("");
+      focus();
+    } catch (error) {
+      if (!controller.signal.aborted)
+        setValidation(
+          signal.aborted
+            ? "Reading took too long. Try a smaller file."
+            : error instanceof Error
+              ? error.message
+              : "Unable to read the file. Try another one.",
+        );
+    } finally {
+      setReading(undefined);
+    }
+  }
+  const compactRequest = "Summarize the preceding conversation for the next turn. Return only the summary.";
+  const activeContext = createMemo(() =>
+    conversation(current.turns, current.summary, !!profile(), draft().prompt.trim()),
+  );
+  const compactable = createMemo(() =>
+    conversation(current.turns, current.summary, !!profile(), compactRequest),
+  );
+  function inspectContext() {
+    open("Context inspector", () => (
+      <Inspector
+        count={activeContext().history.length}
+        omitted={activeContext().omitted}
+        results={activeContext().history.flatMap((p) => p.tools ?? [])}
+        busy={busy()}
+        summary={current.summary}
+        restore={() => w.restoreHistory(profile()?.id)}
+        toggle={(ref) => w.toggleResult(ref, profile()?.id)}
+      />
+    ));
+  }
+  const specs = createMemo(() => (agent() && useTools() ? toolTokens(config()) : 0));
+  const used = createMemo(() => {
+    if (group() !== "chat") return 0;
+    return (
+      specs() +
+      inputTokens({
+        ...draft(),
+        ...attachmentInput(files()),
+        kind: agent() && !useTools() ? "chat" : kind(),
+        systemPrompt: system(),
+        history: activeContext().history,
+        summary: current.summary?.text,
+      })
+    );
+  });
+  function send(compact = false) {
+    if (busy()) return;
+    if (!model().id) return providers();
+    const c = profile();
+    if (c && !w.keys.has(c.id)) return add(c);
+    const budgetError = c && w.budgetError(c.model);
+    if (budgetError) return setValidation(budgetError);
+    const secondary =
+      agent() && (compact || config().automatic || config().agent) ? summaryProfile() : undefined;
+    const summaryError = secondary && w.budgetError(secondary.model);
+    if (summaryError) return setValidation(summaryError);
+    if (kind() === "structured" && !limits().json)
+      return setValidation("Choose Text or a model with structured JSON enabled.");
+    const parts = attachmentInput(compact ? [] : files());
+    if (parts.images?.length && imageRestriction())
+      return setValidation("Remove the images or choose a model with image input.");
+    const pairs = !agent() ? [] : compact ? compactable().history : activeContext().history;
+    if (compact && pairs.length < 2) return;
+    const input: Run = {
+      ...draft(),
+      ...parts,
+      kind: compact || (agent() && !useTools()) ? "chat" : kind(),
+      model: model().id,
+      prompt: compact ? compactRequest : draft().prompt.trim(),
+      systemPrompt: group() === "chat" ? system() : undefined,
+      history: pairs,
+      summary: agent() ? current.summary?.text : undefined,
+      compact: compact ? true : undefined,
+      context: agent() ? config() : undefined,
+      maxTokens: compact ? summaryLimit(model()) : output(),
+    };
+    if (!input.prompt) return setValidation("Enter a prompt.");
+    if (group() === "decision") {
+      if (!input.instruction.trim()) return setValidation("Enter a question.");
+      const n = values(input.criteria).length;
+      if (kind() !== "noul" && (n < 2 || n > 8))
+        return setValidation("Enter 2 to 8 distinct " + (kind() === "score" ? "levels." : "options."));
+    }
+    const size = inputTokens(input) + (compact ? 0 : specs()) + (group() === "chat" ? input.maxTokens : 0);
+    if (!compact && size > limits().window)
+      return setValidation(
+        "Estimated context limit reached. Shorten your input, reduce output tokens or compact the conversation.",
+      );
+    if (!(c ? directFields : requestSchema).safeParse(input).success)
+      return setValidation("Check the input length, model settings and attachments.");
+    setValidation("");
+    const access = c && w.access(c);
+    if (compact) {
+      const sessionId = current.id;
+      setCompacting(true);
+      void w
+        .run(input, model(), c?.id, access, { indices: compactable().indices, summaryProfile: secondary })
+        .then((error) => {
+          if (current.id !== sessionId) return;
+          if (error) setValidation(error);
+          else notify("Context compacted");
+        })
+        .finally(() => setCompacting(false));
+      return;
+    }
+    follow = true;
+    requestAnimationFrame(() => {
+      if (follow && !initial()) window.scrollTo(0, document.documentElement.scrollHeight);
+    });
+    if (current.local) history.replaceState({ session: current.id }, "");
+    const names = fileNames();
+    void w.run(input, model(), c?.id, access, {
+      files: names.length ? names : undefined,
+      indices: activeContext().indices,
+      summaryProfile: secondary,
+    });
+    setFiles([]);
+    edit({ prompt: "" });
+  }
+  function Answer(p: { turn: Turn }) {
+    const t = p.turn;
+    return (
+      <div class="answer">
+        <Show when={t.done?.compaction}>
+          {(c) => (
+            <button class="summary-note" onClick={inspectContext}>
+              <Layers size={14} />
+              {c().applied ? "Context compacted" : "Summary skipped"} · {c().model}
+            </button>
+          )}
+        </Show>
+        <For each={t.tools}>{(tool) => <Trace tool={tool} />}</For>
+        <Show when={t.tool}>
+          <div class="agent-tool">
+            <Workflow />
+            <code>get_time</code>
+            {t.tool}
+          </div>
+        </Show>
+        <Show when={t.scores}>
+          {(scores) => (
+            <div class="probabilities">
+              <For each={scores()}>
+                {(s) => (
+                  <div>
+                    {s.name}
+                    <div>
+                      <i style={{ width: s.probability * 100 + "%" }} />
+                    </div>
+                    <b>{(s.probability * 100).toFixed(1)}%</b>
+                  </div>
+                )}
+              </For>
+            </div>
+          )}
+        </Show>
+        <Show when={t.text}>
+          <Show
+            when={t.request.kind === "structured"}
+            fallback={
+              <div class="k2-ui">
+                <Prose markdown={t.text} />
+              </div>
+            }
+          >
+            <Source text={t.text} />
+          </Show>
+        </Show>
+        <Show when={t.done?.truncated}>
+          <small>Output limit reached. The answer is incomplete.</small>
+        </Show>
+      </div>
+    );
+  }
+  function Reply(p: { turn: Turn }) {
+    const t = p.turn;
+    const details = () =>
+      open("Response details", () => <Details turn={t} direct={!!profile()} policy={policy} />);
+    return (
+      <article>
+        <div class="prompt-row">
+          <Show when={t.error}>
+            <IconButton
+              title="Edit prompt"
+              disabled={busy()}
+              click={() => {
+                edit({
+                  prompt: t.request.prompt,
+                  instruction: t.request.instruction,
+                  criteria: t.request.criteria,
+                });
+                if (t.files?.length) notify("Reattach any files you want to send again.");
+                focus();
+              }}
+            >
+              <Pencil size={16} />
+            </IconButton>
+          </Show>
+          <div class="user">
+            <Chips files={t.files} />
+            {t.request.prompt}
+          </div>
+        </div>
+        <div class="author">
+          <Mark name={t.model.name} />
+          <b>{t.model.name}</b>
+          <span>{route()}</span>
+        </div>
+        <Answer turn={t} />
+        <Show when={!t.done && !t.error && !t.text && !t.scores}>
+          <p role="status" class="pending">
+            {w.summarizing()
+              ? "Compacting context…"
+              : t.tools?.length || t.tool
+                ? "Using tool result…"
+                : "Waiting for a response…"}
+          </p>
+        </Show>
+        <Show when={t.error}>
+          <p role="alert" class="run-error">
+            <Info size={16} />
+            {t.error}
+          </p>
+        </Show>
+        <Show when={t.done}>
+          {(s) => (
+            <div class="meta">
+              <div class="actions">
+                <IconButton
+                  title="Copy response"
+                  click={() => copy(t.scores ? JSON.stringify(t.scores, null, 2) : t.text)}
+                >
+                  <Copy />
+                </IconButton>
+                <IconButton title="Response details" click={details}>
+                  <Info />
+                </IconButton>
+              </div>
+              <div class="metrics">
+                <Show when={s().total !== undefined}>
+                  <span>{s().total?.toLocaleString("en-US")} tokens</span>
+                </Show>
+                <span>{duration(s())}</span>
+                <Show when={speed(s())}>
+                  <span>{speed(s())} tok/s</span>
+                </Show>
+              </div>
+            </div>
+          )}
+        </Show>
+      </article>
+    );
+  }
+  function Format(p: { name: string }) {
+    return (
+      <label class="format">
+        <span>{p.name}</span>
+        <span class="selection">
+          <select
+            id="format"
+            aria-label={p.name}
+            disabled={busy()}
+            onChange={(e) => navigate(options[mode()][e.currentTarget.selectedIndex])}
+          >
+            <For each={options[mode()]}>
+              {(key) => (
+                <option value={key} selected={key === kind()}>
+                  {labels[key]}
+                </option>
+              )}
+            </For>
+          </select>
+          <ChevronDown size={14} />
+        </span>
+      </label>
+    );
+  }
+  return (
+    <>
+      <main classList={{ running: !initial() }}>
+        <header ref={header}>
+          <div class="topbar">
+            <button
+              class="brand"
+              aria-label="Nessi home"
+              disabled={busy()}
+              onClick={() => {
+                navigate("agent");
+                fresh();
+              }}
+            >
+              <img src="/nessi.svg" alt="" width="26" height="26" />
+              <strong>Nessi</strong>
+            </button>
+            <a class="by" href="https://github.com/k2b-dev" target="_blank" rel="noreferrer">
+              by K2B
+            </a>
+            <nav>
+              <a href={docs} target="_blank" rel="noreferrer" aria-label="Docs">
+                <BookOpen />
+                <span>Docs</span>
+              </a>
+              <a href={repo} target="_blank" rel="noreferrer" aria-label="GitHub">
+                <GitHub />
+                <span>GitHub</span>
+              </a>
+              <div class="divider" />
+              <Show when={!initial()}>
+                <button
+                  class="fresh"
+                  aria-label={agent() ? "New chat" : "New run"}
+                  disabled={busy()}
+                  onClick={fresh}
+                >
+                  <Plus />
+                  <span>New {agent() ? "chat" : "run"}</span>
+                </button>
+              </Show>
+              <button
+                class="recents"
+                title="History"
+                aria-label="History"
+                disabled={busy()}
+                onClick={library}
+              >
+                <Clock3 />
+                <span>History</span>
+              </button>
+              <button
+                class="preferences-button"
+                title="Settings"
+                aria-label="Settings"
+                disabled={busy()}
+                onClick={() => settings()}
+              >
+                <Settings />
+                <span>Settings</span>
+              </button>
+            </nav>
+          </div>
+        </header>
+        <div class="middle">
+          <section class="playground" ref={playground}>
+            <div class="intro">
+              <h1>Nessi Playground</h1>
+              <p>
+                {agent() && !useClock() ? "Chat with a model or dictate a message." : descriptions[mode()]}
+              </p>
+            </div>
+            <div id="panel" class={initial() ? "setup" : "result"}>
+              <Show when={!initial()}>
+                <div class="feed">
+                  <section>
+                    <For each={current.turns}>{(t) => <Reply turn={t} />}</For>
+                  </section>
+                </div>
+              </Show>
+              <div class="modes" role="group" aria-label="Nessi capabilities">
+                <For each={modes}>
+                  {(m) => {
+                    const Icon = modesUI[m];
+                    return (
+                      <button
+                        data-a={"mode-" + m}
+                        aria-pressed={mode() === m}
+                        classList={{ picked: mode() === m }}
+                        disabled={busy()}
+                        onClick={() => navigate(choices.get(m) ?? options[m][0])}
+                      >
+                        <Icon />
+                        {m[0].toUpperCase() + m.slice(1)}
+                      </button>
+                    );
+                  }}
+                </For>
+              </div>
+              <div class={initial() ? "flat" : "dock"}>
+                <Composer busy={busy()} drop={drop}>
+                  <Show when={!voice.active()} fallback={<voice.View />}>
+                    <Show when={mode() === "generate"}>
+                      <div class="output">
+                        <Format name="Output" />
+                        <Show when={kind() === "structured"}>
+                          <div class="schema">
+                            <code>title: string</code>
+                            <code>summary: string</code>
+                          </div>
+                        </Show>
+                      </div>
+                    </Show>
+                    <Show when={mode() === "decision"}>
+                      <div class="decision">
+                        <Format name="Format" />
+                        <label>
+                          Question
+                          <input
+                            disabled={busy()}
+                            value={draft().instruction}
+                            onInput={(e) => edit({ instruction: e.currentTarget.value })}
+                            maxlength="240"
+                            placeholder="What should the model decide?"
+                          />
+                        </label>
+                        <Show when={kind() !== "noul"}>
+                          <label>
+                            {kind() === "score" ? "Levels (low to high)" : "Options"}
+                            <input
+                              disabled={busy()}
+                              maxlength="140"
+                              value={draft().criteria}
+                              onInput={(e) => edit({ criteria: e.currentTarget.value })}
+                              placeholder="Separate with commas"
+                            />
+                          </label>
+                        </Show>
+                      </div>
+                    </Show>
+                    <Chips files={fileNames()} remove={(i) => setFiles(files().filter((_, j) => j !== i))} />
+
+                    <div class="editarea">
+                      <textarea
+                        aria-label="Message"
+                        maxlength={maxChars}
+                        rows="2"
+                        placeholder={!initial() && agent() ? "Ask a follow-up…" : placeholder[mode()]}
+                        value={draft().prompt}
+                        onInput={(e) => edit({ prompt: e.currentTarget.value })}
+                        onKeyDown={(e) => {
+                          if (
+                            e.key === "Enter" &&
+                            !e.shiftKey &&
+                            !e.isComposing &&
+                            !matchMedia("(pointer: coarse)").matches
+                          ) {
+                            e.preventDefault();
+                            send();
+                          }
+                        }}
+                      />
+                      <Show when={draft().prompt}>
+                        <IconButton
+                          title="Clear prompt"
+                          class="clear"
+                          click={() => {
+                            edit({ prompt: "" });
+                            focus();
+                          }}
+                        >
+                          <X />
+                        </IconButton>
+                      </Show>
+                    </div>
+                    <div class="tools">
+                      <FileButton
+                        busy={busy()}
+                        imageRestriction={imageRestriction()}
+                        audio={agent() ? (file) => void dictate(file) : undefined}
+                        audioLabel={speechProfile()?.alias ?? "Nessi demo"}
+                        chooseAudio={needsSpeechChoice() ? providers : undefined}
+                        pick={pick}
+                      />
+                      <button
+                        class="model"
+                        disabled={busy()}
+                        title="Select model"
+                        aria-label="Select model"
+                        onClick={models}
+                      >
+                        <Mark name={model().name} />
+                        <span>{model().name}</span>
+                        <ChevronDown size={14} />
+                      </button>
+                      <Show when={agent()}>
+                        <AgentTools
+                          supported={limits().tools}
+                          prefs={prefs}
+                          busy={busy()}
+                          toggle={toggleTool}
+                        />
+                      </Show>
+                      <div class="spacer" />
+                      <Show when={agent()}>
+                        <IconButton
+                          title={
+                            needsSpeechChoice()
+                              ? "Choose dictation provider"
+                              : "Dictate · " + (speechProfile()?.alias ?? speechModel().name)
+                          }
+                          class="dictate"
+                          disabled={busy()}
+                          click={() => void dictate()}
+                        >
+                          <Mic />
+                        </IconButton>
+                        <ContextMeter
+                          used={used()}
+                          capacity={limits().window}
+                          demo={!profile()}
+                          omitted={activeContext().omitted}
+                          summary={current.summary?.text}
+                          busy={busy()}
+                          compacting={compacting() || w.summarizing()}
+                          canCompact={compactable().history.length >= 2}
+                          compact={() => send(true)}
+                          inspect={inspectContext}
+                          edit={() => settings("context")}
+                        />
+                      </Show>
+                      <Show
+                        when={!!w.running() || !!reading()}
+                        fallback={
+                          <button class="run" aria-label="Run" onClick={() => send()}>
+                            <Play />
+                            Run
+                          </button>
+                        }
+                      >
+                        <button
+                          class="run"
+                          aria-label="Stop"
+                          onClick={() => (reading() ? reading()?.abort() : w.stop())}
+                        >
+                          <Square />
+                          Stop
+                        </button>
+                      </Show>
+                    </div>
+                  </Show>
+                </Composer>
+                <Show when={validation() || w.warning() || reading()}>
+                  <p role="status" class="alert">
+                    {reading() ? "Reading files…" : validation() || w.warning()}
+                  </p>
+                </Show>
+              </div>
+            </div>
+          </section>
+        </div>
+      </main>
+      <View />
+    </>
+  );
+}
+render(App, document.getElementById("root")!);

@@ -10,10 +10,11 @@
     "typescript": "^5.7.0"
   },
   "scripts": {
-    "typecheck": "bun run --filter @k2b/nessi typecheck",
-    "test": "bun run --filter @k2b/nessi test",
+    "typecheck": "bun run --filter @k2b/nessi typecheck && bun run --filter nessi-showcase typecheck",
+    "test": "bun run --filter @k2b/nessi test && bun run --filter nessi-showcase test",
     "test:ai": "bun run --filter @k2b/nessi test:ai",
     "test:core": "bun run --filter @k2b/nessi test:core",
-    "build:nessi": "bun run --filter @k2b/nessi build:npm"
+    "build:nessi": "bun run --filter @k2b/nessi build:npm",
+    "build:showcase": "bun run --filter nessi-showcase build"
   }
 }

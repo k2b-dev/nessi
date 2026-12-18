@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <title>Privacy notice · Nessi Playground</title>
+    <link rel="icon" type="image/svg+xml" href="/nessi.svg" />
+    <style>
+      @font-face { font-family: Onest; src: url(/400.woff2); font-display: swap }
+      @font-face { font-family: Onest; src: url(/600.woff2); font-weight: 600 700; font-display: swap }
+      :root { --ink: #172335; --quiet: #596679; --link: #205ac7; --line: #e4e9ef; background: #fff }
+      @media (prefers-color-scheme: dark) {
+        :root { --ink: #e7edf5; --quiet: #aab6c6; --link: #8dbbff; --line: #2c3643; background: #0d1117 }
+      }
+      body { max-width: 44rem; margin: auto; padding: 0 clamp(1.25rem, 5vw, 3rem) 4rem;
+             font: 1rem/1.65 Onest, system-ui, sans-serif; color: var(--ink); overflow-wrap: anywhere }
+      header { display: flex; align-items: center; justify-content: space-between; gap: 1rem;
+               padding: 1.5rem 0; border-bottom: 1px solid var(--line); font-size: .875rem }
+      header a:first-child { display: flex; align-items: center; gap: .5rem; color: var(--ink);
+                             font-size: 1.375rem; font-weight: 600; letter-spacing: -.05em; text-decoration: none }
+      a { color: var(--link); text-underline-offset: .2em }
+      a:focus-visible { outline: 2px solid currentColor; outline-offset: 4px }
+      h1, h2 { font-weight: 600; line-height: 1.2; letter-spacing: -.04em }
+      h1 { font-size: clamp(2.2rem, 7vw, 3rem); margin: clamp(2rem, 6vw, 4rem) 0 .4rem }
+      h2 { font-size: 1.4rem; margin: 2.25rem 0 .75rem }
+      p { margin: .75rem 0 }
+      time { font-size: .875rem; color: var(--quiet) }
+      .intro { font-size: 1.125rem; margin: 1.5rem 0 }
+      .rights { border-inline-start: 3px solid var(--link); padding-inline-start: 1rem }
+    </style>
+  </head>
+  <body>
+    <header>
+      <a href="/" aria-label="Back to Nessi Playground"><img src="/nessi.svg" alt="" width="26" height="26" />Nessi</a>
+      <a href="https://impressum.k2b.dev/" rel="noreferrer">Legal notice</a>
+    </header>
+    <main>
+      <h1>Privacy notice</h1>
+      <time datetime="2026-12-14">Updated 14 December 2026</time>
+      <p class="intro">
+        You can try the Nessi Playground without an account. The demo sends your input through our server.
+        If you connect your own provider, your browser sends requests directly to that provider.
+        Your browser saves chat history by default.
+      </p>
+      <p>
+        This notice covers the Playground operated by K2B. Valentin Kolb in Ulm, Germany, is the data
+        controller. You can find the email and postal addresses in the <a href="https://impressum.k2b.dev/" rel="noreferrer">legal notice</a>.
+        Other operators of this open-source app are responsible for their own deployments.
+      </p>
+
+      <h2>What happens when you run a model?</h2>
+      <p>
+        <strong>Nessi demo.</strong> Our server forwards your request to an AI gateway and the model
+        service it selects. They process your input to generate a reply, produce a decision, or transcribe
+        speech. The reply returns through our server. The Playground server processes this content in
+        memory for the duration of the request and keeps no database of conversations, files, or recordings.
+      </p>
+      <p>
+        A request can include instructions, previous messages, an earlier summary, decision criteria,
+        and tool results. Compacting a chat sends earlier messages to the model for summarization.
+        The model may repeat details from previous inputs. Use fictional examples and keep confidential
+        information and other people’s personal data out of the demo.
+      </p>
+      <p>
+        <strong>Your own provider.</strong> The endpoint you choose receives your IP address, API key,
+        and the content of direct requests. Testing a connection sends the key to that endpoint to
+        retrieve its model list. Our server does not receive your key or the content of direct requests.
+        The app holds the key in memory until you remove the connection, reload, or close the tab.
+        Check the endpoint and its privacy terms before connecting.
+      </p>
+
+      <h2>Files and dictation</h2>
+      <p>
+        Your browser extracts document text and resizes images locally. When you select Run, the request
+        includes the extracted text with document names and any attached images. The original documents
+        stay on your device.
+      </p>
+      <p>
+        Dictation has its own provider setting. Check it even if you use a personal chat provider.
+        Microphone audio stays in your browser until you confirm the recording. Choosing a file under
+        Transcribe audio starts the upload immediately. Dropping an audio file asks for confirmation.
+        The transcription service receives the audio and any language hint. You can edit or discard
+        the transcript before sending it to the chat model.
+      </p>
+
+      <h2>What stays in your browser?</h2>
+      <p>
+        Local history keeps up to 30 sessions, including messages, summaries, filenames, model details,
+        and usage costs. It excludes original attachments and audio. To keep new sessions temporary,
+        turn off <strong>Settings → General → Local history</strong>. To delete an existing session,
+        open it from History and choose <strong>Settings → General → Delete current session</strong>.
+      </p>
+      <p>
+        The app also uses local storage for preferences, spending totals, budgets, and any connection
+        settings you choose to remember. These can remain until you change them or clear this site’s
+        data in your browser. Clearing site data removes local history and settings together.
+        It cannot delete copies already sent to a provider. The Playground uses no advertising cookies
+        or analytics trackers.
+      </p>
+
+      <h2>Site access and demo limits</h2>
+      <p>
+        Our hosting infrastructure processes connection data such as your IP address, the requested
+        URL, and the time of access to deliver and protect the site. The Playground application does
+        not keep an access log. Hosting infrastructure may keep separate security logs.
+        Opening the Playground checks the
+        available demo quota, even if you later use a direct connection.
+      </p>
+      <p>
+        To limit abuse and control spending, the demo records a timestamp, a reserved or charged amount,
+        and a pseudonymous network identifier per model call. It derives the identifier from the IPv4
+        address or IPv6 network prefix using a key that changes daily. The quota database stores no raw
+        IP addresses. Records expire after the UTC day and the rolling one-minute limit have passed.
+        The next demo reservation removes expired entries, so they can remain longer while the demo is idle.
+      </p>
+
+      <h2>Providers and processing locations</h2>
+      <p>
+        Hosting services, AI gateways, and model providers process data for the functions described above.
+        Processing locations and retention periods depend on the service and model route.
+        We cannot guarantee that every request stays in the European Economic Area or that every provider
+        deletes its copy immediately. For details about a demo request, including any international
+        transfers and applicable safeguards, contact us with the model and approximate date and time.
+        Please leave the prompt and API key out of your email.
+      </p>
+
+      <h2>Legal basis and your rights</h2>
+      <p>
+        We rely on our legitimate interests under Article 6(1)(f) GDPR to provide the interactive demo
+        you request, maintain availability, prevent abuse, and limit costs. You have no legal or
+        contractual obligation to submit content. Each feature needs its corresponding input to work.
+        The Decision feature returns model predictions. We do not use them to make decisions about you
+        that have legal or similarly significant effects.
+      </p>
+      <p class="rights">
+        <strong>You can object</strong> to processing based on legitimate interests for reasons
+        relating to your particular situation. To exercise this right, use the contact details in the
+        <a href="https://impressum.k2b.dev/" rel="noreferrer">legal notice</a>.
+      </p>
+      <p>
+        You can also request access, correction, erasure, restriction, and data portability where
+        applicable. You may lodge a complaint with a data protection authority, including the
+        <a href="https://www.baden-wuerttemberg.datenschutz.de/" rel="noreferrer">authority in Baden-Württemberg</a>
+        or the authority where you live or work.
+      </p>
+    </main>
+  </body>
+</html>
