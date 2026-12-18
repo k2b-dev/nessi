@@ -1,0 +1,11 @@
+*
+!package.json
+!tsconfig.json
+!bun.lock
+!packages/nessi/package.json
+!packages/nessi/src
+!packages/showcase
+**/.env*
+**/node_modules
+**/dist
+**/*.sqlite*

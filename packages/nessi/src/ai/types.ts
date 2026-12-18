@@ -89,12 +89,22 @@ export type ToolResultReason = ToolExecutionIssue["reason"] | "timeout" | "malfo
 
 export type Message = UserMessage | AssistantMessage | ToolResultMessage;
 
+/** Amount in major currency units. Applications choose the response field and conversion. */
+export type UsageCost = { amount: number; currency: string };
+
+/** Optional mapping of a single response's raw usage snapshot to its reported cost. */
+export type CostReader = (usage: Readonly<Record<string, unknown>>) => UsageCost | undefined;
+
 export type Usage = {
   /** Every prompt token, including the ones read from or written to a provider cache. */
   input: number;
   output: number;
   /** Part of `input` the provider read from its prompt cache. */
   cacheRead?: number;
+  /** Part of input written to the prompt cache, when reported. */
+  cacheWrite?: number;
+  /** Present on aggregates only if every request reported the same currency. */
+  cost?: UsageCost;
   /** Part of `output` the model spent on reasoning. */
   reasoning?: number;
   total: number;
@@ -381,6 +391,7 @@ export type OpenAICompat = {
 };
 
 export type OpenAICompatibleConfig = ProviderRequestDefaults & {
+  readCost?: CostReader;
   name: string;
   model: string;
   baseURL: string;

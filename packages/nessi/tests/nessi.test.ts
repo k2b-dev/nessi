@@ -1,3 +1,4 @@
+import { previousExchange, summarySettings } from "./mock-provider.js";
 import { describe, it, expect } from "bun:test";
 import { z } from "zod";
 import { nessi } from "../src/nessi.js";
@@ -1370,7 +1371,7 @@ describe("nessi core loop", () => {
 
   it("handles compaction before provider call", async () => {
     let compactCalled = false;
-    const store = memoryStore();
+    const store = await previousExchange();
 
     const events = await collectEvents(
       nessi({
@@ -1380,16 +1381,8 @@ describe("nessi core loop", () => {
         ]),
         systemPrompt: "test",
         store,
-        compact(ctx) {
-          if (compactCalled) return null;
-          compactCalled = true;
-          return (async () => {
-            await ctx.store.append(
-              { role: "user", content: [{ type: "text", text: "Summary" }] },
-              { seq: 0, kind: "summary" },
-            );
-          })();
-        },
+        compactionThreshold: 0.0001,
+        compaction() { compactCalled = true; return summarySettings(); },
         input: "Hi",
       }),
     );
@@ -1412,8 +1405,9 @@ describe("nessi core loop", () => {
           { type: "usage", usage: { input: 10, output: 5, total: 15 } },
         ]),
         systemPrompt: "test",
-        store: memoryStore(),
-        compact: async () => {
+        store: await previousExchange(),
+        compactionThreshold: 0.0001,
+        compaction: async () => {
           await Promise.resolve();
           throw new Error("async compact failed");
         },
@@ -1470,16 +1464,8 @@ describe("nessi core loop", () => {
       nessi({
         provider,
         systemPrompt: "test",
-        store: memoryStore(),
-        compact(ctx) {
-          if (!ctx.force) return null;
-          return (async () => {
-            await ctx.store.append(
-              { role: "user", content: [{ type: "text", text: "Compacted summary" }] },
-              { seq: 0, kind: "summary" },
-            );
-          })();
-        },
+        store: await previousExchange(),
+        compaction: summarySettings,
         input: "Hi",
       }),
     );
@@ -1532,24 +1518,17 @@ describe("nessi core loop", () => {
       nessi({
         provider,
         systemPrompt: "test",
-        store: memoryStore(),
-        compact(ctx) {
-          return (async () => {
-            await ctx.store.append(
-              { role: "user", content: [{ type: "text", text: "Summary" }] },
-              { seq: 0, kind: "summary" },
-            );
-          })();
-        },
+        store: await previousExchange(),
+        compaction: summarySettings,
         input: "Hi",
       }),
     );
 
     const done = events.find((e) => e.type === "loop_end") as any;
     expect(done.reason).toBe("context_overflow");
-    // Should have exactly 2 compaction rounds (normal + force retry), then give up
+    // Should have one compaction attempt, then give up
     const compactionStarts = events.filter((e) => e.type === "compaction_start");
-    expect(compactionStarts.length).toBeLessThanOrEqual(2);
+    expect(compactionStarts.length).toBe(1);
   });
 
   it("emits compaction_end before issue when context-overflow compaction rejects asynchronously", async () => {
@@ -1577,14 +1556,8 @@ describe("nessi core loop", () => {
       nessi({
         provider,
         systemPrompt: "test",
-        store: memoryStore(),
-        compact(ctx) {
-          if (!ctx.force) return null;
-          return (async () => {
-            await Promise.resolve();
-            throw new Error("overflow compact failed");
-          })();
-        },
+        store: await previousExchange(),
+        compaction: async () => { throw Error("overflow compact failed"); },
         input: "Hi",
       }),
     );
@@ -2008,7 +1981,7 @@ describe("nessi core loop", () => {
   });
 
   it("pre-emptive compaction when fillRatio >= 0.85", async () => {
-    let compactCtx: { force: boolean; fillRatio?: number } | null = null;
+    let compactCtx: { reason: string; fillRatio?: number } | null = null;
     // contextWindow=50 with ~200 char input → fillRatio ≈ 1.3 (well above 0.85)
     const provider = mockProvider(
       [
@@ -2018,24 +1991,24 @@ describe("nessi core loop", () => {
       { contextWindow: 50 },
     );
 
-    const store = memoryStore();
+    const store = await previousExchange();
 
     const events = await collectEvents(
       nessi({
         provider,
         systemPrompt: "test",
         store,
-        compact(ctx) {
-          compactCtx = { force: ctx.force, fillRatio: ctx.fillRatio };
-          return null;
+        compaction(ctx) {
+          compactCtx = { reason: ctx.reason, fillRatio: ctx.fillRatio };
+          return summarySettings();
         },
         input: "A ".repeat(100),
       }),
     );
 
-    // Should have attempted compaction with force=true due to high fillRatio
+    // Should have attempted compaction with reason automatic due to high fillRatio
     expect(compactCtx).not.toBeNull();
-    expect(compactCtx!.force).toBe(true);
+    expect(compactCtx!.reason).toBe("automatic");
     expect(compactCtx!.fillRatio).toBeDefined();
     expect(compactCtx!.fillRatio!).toBeGreaterThanOrEqual(0.85);
 
@@ -2044,8 +2017,8 @@ describe("nessi core loop", () => {
     expect(done.reason).toBe("stop");
   });
 
-  it("compact called with force=false and low fillRatio when context is small", async () => {
-    let compactCtx: { force: boolean; fillRatio?: number } | null = null;
+  it("does not resolve compaction settings when context is small", async () => {
+    let compactCtx: { reason: string; fillRatio?: number } | null = null;
     const provider = mockProvider(
       [
         { type: "text", delta: "OK" },
@@ -2058,21 +2031,16 @@ describe("nessi core loop", () => {
       nessi({
         provider,
         systemPrompt: "test",
-        store: memoryStore(),
-        compact(ctx) {
-          compactCtx = { force: ctx.force, fillRatio: ctx.fillRatio };
-          return null; // no compaction needed
+        store: await previousExchange(),
+        compaction(ctx) {
+          compactCtx = { reason: ctx.reason, fillRatio: ctx.fillRatio };
+          return summarySettings(); // no compaction needed
         },
         input: "Hi",
       }),
     );
 
-    // compact IS called, but with force=false and very low fillRatio
-    expect(compactCtx).not.toBeNull();
-    expect(compactCtx!.force).toBe(false);
-    expect(compactCtx!.fillRatio).toBeDefined();
-    expect(compactCtx!.fillRatio!).toBeLessThan(0.01);
-    // No compaction events should have been emitted (compact returned null)
+    expect(compactCtx).toBeNull();
     const types = events.map((e) => e.type);
     expect(types).not.toContain("compaction_start");
     const done = events.find((e) => e.type === "loop_end") as any;
@@ -2080,7 +2048,7 @@ describe("nessi core loop", () => {
   });
 
   it("estimates compaction pressure after historical projection and tool-result truncation", async () => {
-    const store = memoryStore();
+    const store = await previousExchange();
     await store.append({
       role: "assistant",
       content: [{ type: "tool_call", id: "large-1", name: "large", args: {} }],
@@ -2092,7 +2060,7 @@ describe("nessi core loop", () => {
       result: `FULL:${"f".repeat(10_000)}`,
       historicalResult: { originLoopId: "old-loop", value: `HISTORY:${"h".repeat(100)}` },
     });
-    let compactCtx: { force: boolean; fillRatio?: number } | null = null;
+    let compactCtx: { reason: string; fillRatio?: number } | null = null;
 
     await collectEvents(nessi({
       loopId: "new-loop",
@@ -2106,20 +2074,18 @@ describe("nessi core loop", () => {
       systemPrompt: "test",
       store,
       maxToolResultChars: 80,
-      compact(ctx) {
-        compactCtx = { force: ctx.force, fillRatio: ctx.fillRatio };
-        return null;
+      compaction(ctx) {
+        compactCtx = { reason: ctx.reason, fillRatio: ctx.fillRatio };
+        return summarySettings();
       },
       input: "Continue",
     }));
 
-    expect(compactCtx).not.toBeNull();
-    expect(compactCtx!.force).toBe(false);
-    expect(compactCtx!.fillRatio).toBeLessThan(0.5);
+    expect(compactCtx).toBeNull();
   });
 
   it("does not treat prior output tokens as input context pressure", async () => {
-    const compactCalls: Array<{ force: boolean; fillRatio?: number }> = [];
+    const compactCalls: Array<{ reason: string; fillRatio?: number }> = [];
     const tool = defineTool({
       name: "small_tool",
       description: "Return a small result",
@@ -2143,18 +2109,16 @@ describe("nessi core loop", () => {
     await collectEvents(nessi({
       provider,
       systemPrompt: "test",
-      store: memoryStore(),
+      store: await previousExchange(),
       tools: [tool],
-      compact(ctx) {
-        compactCalls.push({ force: ctx.force, fillRatio: ctx.fillRatio });
-        return null;
+      compaction(ctx) {
+        compactCalls.push({ reason: ctx.reason, fillRatio: ctx.fillRatio });
+        return summarySettings();
       },
       input: "Run it",
     }));
 
-    expect(compactCalls).toHaveLength(2);
-    expect(compactCalls[1]?.force).toBe(false);
-    expect(compactCalls[1]?.fillRatio).toBeLessThan(0.85);
+    expect(compactCalls).toHaveLength(0);
   });
 
   it("context overflow error includes overflowRatio from provider", async () => {
@@ -2213,17 +2177,8 @@ describe("nessi core loop", () => {
       nessi({
         provider,
         systemPrompt: "test",
-        store: memoryStore(),
-        compact(ctx) {
-          if (!ctx.force) return null;
-          retryFillRatio = ctx.fillRatio;
-          return (async () => {
-            await ctx.store.append(
-              { role: "user", content: [{ type: "text", text: "Compacted" }] },
-              { seq: 0, kind: "summary" },
-            );
-          })();
-        },
+        store: await previousExchange(),
+        compaction(ctx) { retryFillRatio = ctx.fillRatio; return summarySettings(); },
         input: "Hi",
       }),
     );

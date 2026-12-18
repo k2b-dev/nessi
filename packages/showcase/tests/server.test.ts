@@ -1,0 +1,1096 @@
+import { expect, test, jest } from "bun:test";
+import type { Provider } from "@k2b/nessi/ai";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { catalog } from "./fixtures";
+import { demoConfig, renderIndex } from "../server/config";
+import { chat } from "../server/chat";
+import { chatProvider } from "../execute";
+import { createLimits, network } from "../server/limits";
+
+const now = 86400 * 10 + 500;
+function slot(limits: ReturnType<typeof createLimits>, address: string, time = now) {
+  const result = limits.take(address, time);
+  if ("reason" in result) throw Error(result.reason);
+  return result;
+}
+
+test("two simultaneous requests occupy both slots, even across a minute boundary", () => {
+  const limits = createLimits(":memory:", 100);
+  const a = slot(limits, "a");
+  slot(limits, "a");
+  expect(limits.take("a", now + 60)).toMatchObject({ reason: "busy" });
+  for (const address of ["b", "c", "d", "e"]) slot(limits, address);
+  expect(limits.take("f", now)).toMatchObject({ reason: "busy" });
+  a.release();
+  slot(limits, "f");
+  limits.close();
+});
+
+test("rolling minute spans midnight, daily quota resets at midnight", () => {
+  const limits = createLimits(":memory:", 100);
+  for (let i = 0; i < 30; i++) slot(limits, "a", now + i * 60).release();
+  expect(limits.take("a", now + 1800)).toMatchObject({ reason: "day" });
+  const midnight = 86400 * 11;
+  for (let i = 0; i < 5; i++) slot(limits, "b", midnight - 1).release();
+  expect(limits.take("b", midnight)).toMatchObject({ reason: "minute" });
+  slot(limits, "a", midnight);
+  slot(limits, "b", midnight + 59);
+  limits.close();
+});
+
+test("reservations survive a restart and apply across clients", () => {
+  const dir = mkdtempSync(tmpdir() + "/nessi-test-");
+  try {
+    const file = dir + "/quota.sqlite";
+    const first = createLimits(file, 1);
+    slot(first, "one");
+    first.close();
+    const second = createLimits(file, 1);
+    expect(second.take("two", now)).toMatchObject({ reason: "budget" });
+    slot(second, "two", now + 86400);
+    second.close();
+  } finally {
+    rmSync(dir, { recursive: true });
+  }
+});
+
+const demoGateway = { access: { apiKey: "unused", baseURL: "https://upstream.test/v1" }, catalog };
+const valid = { prompt: "Hi", model: catalog.chat[0].id, history: [] };
+function request(data: object, origin = "https://demo.test", signal?: AbortSignal) {
+  return new Request("https://demo.test/api/chat", {
+    method: "POST",
+    headers: { host: "demo.test", origin, "content-type": "application/json" },
+    body: JSON.stringify({ ...valid, ...data }),
+    signal,
+  });
+}
+function mock(stream: Provider["stream"]) {
+  return (model: string): Provider => ({ ...chatProvider(demoGateway.access, model), stream });
+}
+
+test("reject invalid requests before spending any budget", async () => {
+  const limits = createLimits(":memory:", 1);
+  const noCall = () => {
+    throw Error("unexpected provider");
+  };
+  for (const data of [
+    { model: "other" },
+    { tools: [] },
+    { prompt: " " },
+    { prompt: "a".repeat(2001) },
+    { history: [{ role: "system" }] },
+    { history: Array(6).fill({ question: "a", answer: "b" }) },
+  ]) {
+    expect((await chat(request(data), "a", limits, demoGateway, noCall)).status).toBe(400);
+  }
+  expect((await chat(request({}, "https://other.test"), "a", limits, demoGateway, noCall)).status).toBe(403);
+  slot(limits, "a");
+  limits.close();
+});
+
+test("bound context by bytes, hide thinking, and report only the last usage snapshot", async () => {
+  const limits = createLimits(":memory:", 1);
+  const history = [
+    { question: "old", answer: "湖".repeat(5000) },
+    { question: "last", answer: "answer" },
+  ];
+  let sent;
+  const response = await chat(request({ history }), "a", limits, demoGateway, (_, id) =>
+    mock(async function* (req) {
+      sent = req;
+      yield { type: "block_start", kind: "thinking", blockId: "a", index: 0 };
+      yield { type: "block_delta", blockId: "a", delta: "hidden" };
+      yield { type: "usage", usage: { input: 5, output: 1, total: 6 } };
+      yield { type: "block_start", kind: "text", blockId: "b", index: 1 };
+      yield { type: "block_delta", blockId: "b", delta: "Hallo!\n" };
+      yield { type: "usage", finishReason: "max_tokens", usage: { input: 5, output: 5, total: 10 } };
+    })(id),
+  );
+  const events = (await response.text())
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  expect(events).toEqual([
+    { type: "text", text: "Hallo!\n" },
+    {
+      type: "done",
+      calls: 1,
+      firstMs: expect.any(Number),
+      input: 5,
+      output: 5,
+      total: 10,
+      elapsedMs: expect.any(Number),
+      truncated: true,
+    },
+  ]);
+  expect(sent).toMatchObject({
+    maxOutputTokens: 1024,
+    messages: [
+      { role: "user", content: ["last"] },
+      { role: "assistant", content: [{ type: "text", text: "answer" }] },
+      { role: "user", content: ["Hi"] },
+    ],
+  });
+  const limited = await chat(request({}), "b", limits, demoGateway);
+  expect(limited.status).toBe(429);
+  expect(limited.headers.has("Retry-After")).toBe(true);
+  limits.close();
+});
+
+test("disconnection aborts generation and releases capacity", async () => {
+  const limits = createLimits(":memory:", 10);
+  const controller = new AbortController();
+  const response = await chat(request({}, undefined, controller.signal), "a", limits, demoGateway, (_, id) =>
+    mock(async function* (req) {
+      await new Promise((resolve) => req.signal?.addEventListener("abort", resolve, { once: true }));
+      req.signal?.throwIfAborted();
+    })(id),
+  );
+  controller.abort();
+  expect(await response.text()).toBe("");
+  slot(limits, "a");
+  slot(limits, "a");
+  limits.close();
+});
+
+test("an empty stream or provider exception never leaks provider details", async () => {
+  const limits = createLimits(":memory:", 10);
+  const empty = await chat(request({}), "a", limits, demoGateway, (_, id) => mock(async function* () {})(id));
+  expect(await empty.json()).toEqual({ type: "error", reason: "empty" });
+  const failed = await chat(request({}), "a", limits, demoGateway, (_, id) =>
+    mock(async function* () {
+      throw Error("internal");
+    })(id),
+  );
+  expect(await failed.json()).toEqual({ type: "error", reason: "provider" });
+  limits.close();
+});
+
+test("network quotas group IPv6 by /64 and normalize mapped IPv4", () => {
+  expect(network("2001:db8:0:1::1")).toBe(network("2001:0db8:0:1:abcd::2"));
+  expect(network("2001:db8:0:1::1")).not.toBe(network("2001:db8:0:2::1"));
+  expect(network("::ffff:192.0.2.1")).toBe(network("192.0.2.1"));
+  expect(network("192.0.2.2")).not.toBe(network("192.0.2.1"));
+});
+
+import { wav } from "../execute";
+
+test("reject routing overrides, incompatible models and malformed PCM before reserving quota", async () => {
+  const limits = createLimits(":memory:", 5);
+  const access = demoGateway;
+  for (const fields of [
+    { baseURL: "https://example.test" },
+    { apiKey: "test" },
+    { kind: "file", model: catalog.audio[0].id },
+    { kind: "noul", instruction: "Yes?" },
+    { kind: "choice", model: catalog.decision[0].id, instruction: "Pick", criteria: "A,A" },
+  ]) {
+    expect((await chat(request(fields), "local", limits, access)).status).toBe(400);
+  }
+  for (const size of [0, 5, 960002]) {
+    const req = new Request("https://demo.test/api/chat", {
+      method: "POST",
+      body: new ArrayBuffer(size),
+      headers: { "content-type": "application/octet-stream", "x-model": catalog.audio[0].id },
+    });
+    expect((await chat(req, "local", limits, access)).status).toBe(400);
+  }
+  expect(limits.remaining("local", now)).toBe(30);
+  limits.close();
+});
+test("WAV header describes 16 kHz mono signed PCM", async () => {
+  const data = await wav(new Int16Array([1, -42]).buffer).arrayBuffer();
+  const view = new DataView(data);
+  expect(view.getUint32(24, true)).toBe(16000);
+  expect(view.getUint16(22, true)).toBe(1);
+  expect(view.getUint32(40, true)).toBe(4);
+  expect(view.getInt16(46, true)).toBe(-42);
+});
+function jsonReply(text: string): Provider["stream"] {
+  return async function* () {
+    yield { type: "block_start", kind: "text", blockId: "1", index: 0 };
+    yield { type: "block_delta", blockId: "1", delta: text };
+    yield { type: "block_end", blockId: "1", index: 0, block: { type: "text", text } };
+    yield { type: "usage", finishReason: "stop", usage: { input: 4, output: 10, total: 14 } };
+  };
+}
+
+test("validated JSON has usage and elapsed time but no streaming speed measurement", async () => {
+  const limits = createLimits(":memory:", 1);
+  const response = await chat(request({ kind: "structured" }), "a", limits, demoGateway, (_, id) =>
+    mock(jsonReply('{"title":"Refund","summary":"Duplicate charge"}'))(id),
+  );
+  const done = JSON.parse((await response.text()).trim().split("\n").at(-1)!);
+  expect(done).toMatchObject({ type: "done", total: 14, elapsedMs: expect.any(Number) });
+  expect(done).not.toHaveProperty("firstMs");
+  limits.close();
+});
+
+test("a blocked JSON repair reports the actual quota and never makes a second model call", async () => {
+  const limits = createLimits(":memory:", 1);
+  let calls = 0;
+  const response = await chat(request({ kind: "structured" }), "a", limits, demoGateway, (_, id) =>
+    mock(async function* (req) {
+      calls++;
+      yield* jsonReply("{}")(req);
+    })(id),
+  );
+  expect(await response.json()).toEqual({ type: "error", reason: "budget" });
+  expect(calls).toBe(1);
+  limits.close();
+});
+
+test("follow-up calls consume the shared allowance and report the remaining calls", () => {
+  const limits = createLimits(":memory:", 2);
+  const a = slot(limits, "a", now);
+  expect(limits.remaining("b", now)).toBe(30);
+  expect(a.charge(now)).toBeUndefined();
+  expect(a.charge(now)).toMatchObject({ reason: "budget" });
+  expect(limits.remaining("b", now)).toBe(0);
+  a.release();
+  limits.close();
+});
+
+test("demo forwards user instructions, summary and image content, with a fixed model and output cap", async () => {
+  const limits = createLimits(":memory:", 5);
+  const image = { type: "file", mediaType: "image/jpeg", data: "/9j/" };
+  let sent;
+  const res = await chat(
+    request({ systemPrompt: "Short", summary: "Earlier", document: "file.txt\nHello", images: [image] }),
+    "a",
+    limits,
+    demoGateway,
+    (_, id) =>
+      mock(async function* (req) {
+        sent = req;
+        yield { type: "block_start", kind: "text", blockId: "1", index: 0 };
+        yield { type: "block_delta", blockId: "1", delta: "Okay" };
+        yield { type: "usage", finishReason: "stop", usage: { input: 4, output: 1, total: 5 } };
+      })(id),
+  );
+  expect(await res.text()).toContain("Okay");
+  expect(sent).not.toHaveProperty("tools");
+  expect(sent).toMatchObject({
+    systemPrompt: expect.stringContaining("Short\nYou have no tools enabled"),
+    messages: [
+      { role: "assistant", content: [{ type: "text", text: "Earlier conversation summary:\nEarlier" }] },
+      { role: "user", content: ["Hi\n\nfile.txt\nHello", image] },
+    ],
+  });
+  for (const fields of [
+    { maxTokens: 1025 },
+    { systemPrompt: "X".repeat(4001) },
+    { document: "A".repeat(8001) },
+    { images: [image], model: catalog.chat[1].id },
+    { images: [{ ...image, data: "!" }] },
+    { compact: true },
+  ]) {
+    expect((await chat(request(fields), "a", limits, demoGateway)).status).toBe(400);
+  }
+  limits.close();
+});
+test("compaction accepts only an explicit normal stream finish and charges the same quota", async () => {
+  const limits = createLimits(":memory:", 3);
+  for (const reason of ["max_tokens", undefined, "stop"] as const) {
+    const response = await chat(
+      request({
+        compact: true,
+        history: [
+          { question: "A", answer: "B".repeat(120) },
+          { question: "C", answer: "D" },
+        ],
+      }),
+      "a",
+      limits,
+      demoGateway,
+      (_, id) =>
+        mock(async function* () {
+          yield { type: "block_start", kind: "text", blockId: "1", index: 0 };
+          yield { type: "block_delta", blockId: "1", delta: "Summary" };
+          yield { type: "block_end", blockId: "1", index: 0, block: { type: "text", text: "Summary" } };
+          yield { type: "usage", finishReason: reason, usage: { input: 7, output: 1, total: 8 } };
+        })(id),
+    );
+    const events = (await response.text()).trim().split("\n");
+    expect(JSON.parse(events.at(-1)!)).toMatchObject(
+      reason === "stop" ? { type: "done", truncated: false } : { type: "error", reason: "compaction" },
+    );
+    expect(events.some((row) => JSON.parse(row).type === "summary")).toBe(reason === "stop");
+  }
+  expect((await chat(request({}), "b", limits, demoGateway)).status).toBe(429);
+  limits.close();
+});
+
+test("the agent gets the bounded conversation, active summary and clock tool", async () => {
+  const limits = createLimits(":memory:", 5);
+  let sent;
+  const history = [
+    { question: "too old", answer: "湖".repeat(5000) },
+    { question: "City?", answer: "London" },
+  ];
+  const response = await chat(
+    request({ kind: "agent", summary: "Trip", history }),
+    "a",
+    limits,
+    demoGateway,
+    (_, id) =>
+      mock(async function* (req) {
+        sent = req;
+        yield* jsonReply("Hello")(req);
+      })(id),
+  );
+  expect(await response.text()).toContain("Hello");
+  expect(sent).toMatchObject({
+    messages: [
+      { role: "assistant", content: [{ type: "text", text: "Earlier conversation summary:\nTrip" }] },
+      { role: "user", content: ["City?"] },
+      { role: "assistant", content: [{ type: "text", text: "London" }] },
+      { role: "user", content: [{ type: "text", text: "Hi" }] },
+    ],
+    systemPrompt: expect.stringContaining("Use only the tools available"),
+    tools: [expect.objectContaining({ name: "get_time" })],
+  });
+  limits.close();
+});
+
+test("the agent separates text and settles each reported price across a tool call", async () => {
+  const limits = createLimits(":memory:", 2);
+  let calls = 0;
+  const response = await chat(request({ kind: "agent" }), "a", limits, demoGateway, (_, id) =>
+    mock(async function* (req) {
+      if (++calls > 1) {
+        for await (const event of jsonReply("Here is the result.")(req)) {
+          if (event.type === "usage") event.usage.cost = { amount: 0.0000415, currency: "EUR" };
+          yield event;
+        }
+        return;
+      }
+      yield { type: "block_start", kind: "text", blockId: "1", index: 0 };
+      yield { type: "block_delta", blockId: "1", delta: "Checking." };
+      yield { type: "block_end", blockId: "1", index: 0, block: { type: "text", text: "Checking." } };
+      yield { type: "block_start", kind: "tool_call", blockId: "2", index: 1, callId: "c", name: "get_time" };
+      yield {
+        type: "block_end",
+        blockId: "2",
+        index: 1,
+        block: { type: "tool_call", id: "c", name: "get_time", args: {} },
+      };
+      yield {
+        type: "usage",
+        finishReason: "tool_use",
+        usage: { input: 4, output: 10, total: 14, cost: { amount: 0.000123, currency: "EUR" } },
+      };
+    })(id),
+  );
+  const events = (await response.text())
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  expect(calls).toBe(2);
+  expect(
+    events
+      .filter((e) => e.type === "text")
+      .map((e) => e.text)
+      .join(""),
+  ).toBe("Checking.\n\nHere is the result.");
+  expect(events.at(-1).price.source).toBe("reported");
+  expect(events.at(-1).price.amount).toBeCloseTo(0.0001645, 10);
+  // 123 exact micro-euros plus 41.5 rounded up to 42.
+  expect(limits.take("b", undefined, 19836)).toMatchObject({ reason: "budget" });
+  expect(limits.take("b", undefined, 19835)).not.toHaveProperty("reason");
+  limits.close();
+});
+
+test("the demo passes the selected language through to one multipart transcription", async () => {
+  const limits = createLimits(":memory:", 3);
+  const languages: (FormDataEntryValue | null)[] = [];
+  const endpoint = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(req) {
+      const body = await req.formData();
+      languages.push(body.get("language"));
+      return Response.json({ text: "Das ist ein Test." });
+    },
+  });
+  const transcribe = (language?: string) =>
+    chat(
+      new Request("https://demo.test/api/chat", {
+        method: "POST",
+        body: new Int16Array(16000),
+        headers: {
+          "Content-Type": "application/octet-stream",
+          "X-Model": catalog.audio[0].id,
+          ...(language ? { "X-Language": language } : {}),
+        },
+      }),
+      "local",
+      limits,
+      { ...demoGateway, access: { baseURL: endpoint.url.href } },
+    );
+  try {
+    expect((await transcribe("invalid")).status).toBe(400);
+    expect(await (await transcribe("de")).text()).toContain("Das ist ein Test.");
+    expect(await (await transcribe()).text()).toContain("Das ist ein Test.");
+    expect(languages).toEqual(["de", null]);
+  } finally {
+    endpoint.stop(true);
+    limits.close();
+  }
+});
+
+test("the deployment chooses defaults and the server only calls the configured chat models", async () => {
+  const config = demoConfig({ BASE_URL: "https://other.test/v1", CHAT_MODELS: "org/new, second" }, "private");
+  expect(config.catalog.chat.map((m) => m.id)).toEqual(["org/new", "second"]);
+  expect(config.catalog.audio).toEqual([]);
+  expect(config.catalog.decision).toEqual([]);
+  const limits = createLimits(":memory:", 1);
+  try {
+    for (const input of [{}, { model: "org/new", kind: "noul", instruction: "Yes?" }])
+      expect((await chat(request(input), "a", limits, config)).status).toBe(400);
+    const routed: string[] = [];
+    const res = await chat(request({ model: "org/new" }), "a", limits, config, (access, model) => {
+      routed.push(access.baseURL, model);
+      return mock(jsonReply("OK"))(model);
+    });
+    expect(await res.text()).toContain("OK");
+    expect(routed).toEqual(["https://other.test/v1", "org/new"]);
+  } finally {
+    limits.close();
+  }
+});
+
+test("configured capabilities restrict requests and the page contains only public model metadata", async () => {
+  const config = demoConfig(
+    {
+      BASE_URL: "https://other.test/v1",
+      CHAT_MODELS: JSON.stringify([
+        {
+          id: "plain",
+          name: "</script>$&",
+          limits: { tools: false, json: false, vision: false, window: 4096, output: 200 },
+        },
+      ]),
+      TRANSCRIPTION_MODELS: "voice",
+      DECISION_MODELS: "classify",
+    },
+    "private",
+  );
+  const encoded = renderIndex("__DEMO_MODELS__", config.catalog);
+  expect(encoded).not.toMatch(/<|private|other\.test/);
+  expect(JSON.parse(encoded)).toEqual(config.catalog);
+  expect(config.catalog.audio[0].id).toBe("voice");
+  expect(config.catalog.decision[0].id).toBe("classify");
+  const limits = createLimits(":memory:", 1);
+  try {
+    for (const fields of [{ kind: "agent" }, { kind: "structured" }, { maxTokens: 201 }])
+      expect(
+        (await chat(request({ model: "plain", maxTokens: 100, ...fields }), "a", limits, config)).status,
+      ).toBe(400);
+    slot(limits, "a");
+  } finally {
+    limits.close();
+  }
+});
+
+test("startup refuses missing, duplicated or invalid model settings", () => {
+  const base = { BASE_URL: "https://example.test/v1", CHAT_MODELS: "chat" };
+  for (const overrides of [
+    { BASE_URL: "" },
+    { BASE_URL: "http://example.test/v1" },
+    { TRUST_PROXY: "yes" },
+    { BASE_URL: "https://key@example.test" },
+    { CHAT_MODELS: "" },
+    { CHAT_MODELS: "same, same" },
+    { TRANSCRIPTION_MODELS: "[bad" },
+    { DECISION_MODELS: '[{"id":"a","name":"A","apiKey":"secret"}]' },
+  ])
+    expect(() => demoConfig({ ...base, ...overrides }, "unused")).toThrow();
+});
+
+test("a usage footer cannot undo a token cutoff", async () => {
+  const limits = createLimits(":memory:", 1);
+  try {
+    const response = await chat(request({}), "a", limits, demoGateway, (_, id) =>
+      mock(async function* () {
+        yield { type: "block_start", kind: "text", blockId: "one", index: 0 };
+        yield { type: "block_delta", blockId: "one", delta: "Partial" };
+        yield { type: "usage", finishReason: "max_tokens", usage: { input: 1, output: 2, total: 3 } };
+        yield { type: "usage", usage: { input: 1, output: 3, total: 4 } };
+      })(id),
+    );
+    expect(JSON.parse((await response.text()).trim().split("\n").at(-1)!)).toMatchObject({
+      type: "done",
+      total: 4,
+      truncated: true,
+    });
+  } finally {
+    limits.close();
+  }
+});
+
+test("enforce configured context windows before reserving quota", async () => {
+  const limits = createLimits(":memory:", 1);
+  const models = {
+    ...catalog,
+    chat: [
+      { ...catalog.chat[0], limits: { window: 200, output: 50, json: true, tools: true, vision: true } },
+    ],
+  };
+  try {
+    for (const extra of [
+      { prompt: "q".repeat(900) },
+      { systemPrompt: "s".repeat(900) },
+      { images: [{ mediaType: "image/jpeg", data: "/9j/", type: "file" }] },
+    ]) {
+      expect(
+        (
+          await chat(
+            request({ ...extra, maxTokens: 50 }),
+            "a",
+            limits,
+            { ...demoGateway, catalog: models },
+            () => {
+              throw Error("unexpected provider");
+            },
+          )
+        ).status,
+      ).toBe(400);
+    }
+    slot(limits, "a");
+  } finally {
+    limits.close();
+  }
+});
+
+test("canceling the response stops upstream work and frees the slot", async () => {
+  const limits = createLimits(":memory:", 5);
+  try {
+    const stopped = Promise.withResolvers<void>();
+    const response = await chat(request({}), "client", limits, demoGateway, (_, id) =>
+      mock(async function* (req) {
+        const signal = req.signal!;
+        try {
+          if (!signal.aborted)
+            await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }));
+          signal.throwIfAborted();
+        } finally {
+          stopped.resolve();
+        }
+      })(id),
+    );
+    await response.body!.cancel();
+    await stopped.promise;
+    await Bun.sleep(0);
+    slot(limits, "client");
+    slot(limits, "client");
+  } finally {
+    limits.close();
+  }
+});
+
+test("allow local development and reject unusable credentials at startup", () => {
+  const env = { BASE_URL: "http://127.0.0.1:8080/v1", CHAT_MODELS: "one" };
+  expect(demoConfig(env, "key\n").access.apiKey).toBe("key");
+  for (const key of ["", "  ", "first\nsecond"]) expect(() => demoConfig(env, key)).toThrow("API_KEY");
+});
+
+test("missing usage is unavailable instead of a zero price", async () => {
+  const limits = createLimits(":memory:", 1);
+  try {
+    const response = await chat(request({}), "a", limits, demoGateway, (_, id) =>
+      mock(async function* () {
+        yield { type: "block_start", kind: "text", blockId: "one", index: 0 };
+        yield { type: "block_delta", blockId: "one", delta: "Hello" };
+        yield { type: "usage", finishReason: "stop", usage: { input: 0, output: 0, total: 0 } };
+      })(id),
+    );
+    const done = JSON.parse((await response.text()).trim().split("\n").at(-1)!);
+    expect(done.type).toBe("done");
+    expect(done).not.toHaveProperty("input");
+    expect(done).not.toHaveProperty("total");
+  } finally {
+    limits.close();
+  }
+});
+
+test("the proxy must preserve the public Host for browser requests", async () => {
+  const limits = createLimits(":memory:", 1);
+  try {
+    const req = request({});
+    req.headers.set("host", "127.0.0.1:3988");
+    expect((await chat(req, "a", limits, demoGateway)).status).toBe(403);
+    slot(limits, "a");
+  } finally {
+    limits.close();
+  }
+});
+
+test("three successive tool calls end with an explicit turn limit", async () => {
+  const limits = createLimits(":memory:", 3);
+  try {
+    let calls = 0;
+    const response = await chat(request({ kind: "agent" }), "a", limits, demoGateway, (_, id) =>
+      mock(async function* () {
+        const callId = "clock-" + ++calls;
+        yield { type: "block_start", kind: "tool_call", blockId: callId, index: 0, callId, name: "get_time" };
+        yield {
+          type: "block_end",
+          blockId: callId,
+          index: 0,
+          block: { type: "tool_call", id: callId, name: "get_time", args: {} },
+        };
+        yield { type: "usage", finishReason: "tool_use", usage: { input: 1, output: 2, total: 3 } };
+      })(id),
+    );
+    const last = JSON.parse((await response.text()).trim().split("\n").at(-1)!);
+    expect(last).toEqual({ type: "error", reason: "max_turns" });
+    expect(calls).toBe(3);
+  } finally {
+    limits.close();
+  }
+});
+
+test("rebuild the original dictation WAV from the PCM payload", async () => {
+  const original = await Bun.file(import.meta.dir + "/launch-update.wav").arrayBuffer();
+  expect(await wav(original.slice(44)).arrayBuffer()).toEqual(original);
+});
+
+import { Database } from "bun:sqlite";
+import { reservation } from "../server/limits";
+
+test("reconcile a reservation once, preserve the per-network count and never release an uncertain cost", () => {
+  const limits = createLimits(":memory:", 1);
+  try {
+    const first = slot(limits, "a");
+    expect(limits.take("b", now, 1)).toMatchObject({ reason: "budget" });
+    first.settle(0.000125);
+    first.settle(0);
+    first.release();
+    expect(limits.remaining("a", now)).toBe(29);
+    expect(limits.take("b", now, 9876)).toMatchObject({ reason: "budget" });
+    const second = limits.take("b", now, 9875);
+    if ("reason" in second) throw Error(second.reason);
+    second.release();
+    expect(limits.take("a", now, 1)).toMatchObject({ reason: "budget" });
+  } finally {
+    limits.close();
+  }
+});
+
+test("migrate historical one-cent calls in place and preserve settlements through restart", () => {
+  const dir = mkdtempSync(tmpdir() + "/nessi-pricing-");
+  try {
+    const file = dir + "/quota.sqlite";
+    const original = new Database(file, { create: true });
+    original.run("CREATE TABLE calls (client TEXT NOT NULL, time INTEGER NOT NULL)");
+    original.run("INSERT INTO calls VALUES ('legacy', ?)", [now]);
+    original.close();
+    const first = createLimits(file, 2);
+    const a = slot(first, "a");
+    a.settle(0.0005);
+    a.release();
+    first.close();
+    const second = createLimits(file, 2);
+    expect(second.take("b", now, 9501)).toMatchObject({ reason: "budget" });
+    expect(second.take("b", now, 9500)).not.toHaveProperty("reason");
+    second.close();
+  } finally {
+    rmSync(dir, { recursive: true });
+  }
+});
+
+test("concurrent calls settle against their own reservation and their original UTC day", () => {
+  const limits = createLimits(":memory:", 1);
+  const midnight = 86400 * 11;
+  try {
+    const a = limits.take("a", midnight - 1, 3000),
+      b = limits.take("b", midnight - 1, 7000);
+    if ("reason" in a || "reason" in b) throw Error();
+    b.settle(0);
+    const next = slot(limits, "c", midnight);
+    a.settle(0.012);
+    expect(limits.remaining("d", midnight)).toBe(0);
+    next.settle(0.0001);
+    expect(limits.take("d", midnight, 9900)).not.toHaveProperty("reason");
+  } finally {
+    limits.close();
+  }
+});
+
+test("reserve from the configured window, highest input rate, output cap and audio duration", () => {
+  expect(reservation(catalog.chat[0], "chat", 40)).toBe(10000);
+  expect(reservation({ ...catalog.chat[0], rates: { input: 1, output: 4, cacheWrite: 2 } }, "chat", 40)).toBe(
+    8192 * 2 + 160,
+  );
+  expect(
+    reservation({ ...catalog.audio[0], rates: { input: 0, output: 0, second: 0.005 } }, "audio", 40),
+  ).toBe(150000);
+});
+
+test("charge the last snapshot for each schema attempt and combine reported and estimated prices", async () => {
+  const limits = createLimits(":memory:", 1);
+  const config = {
+    ...demoGateway,
+    catalog: { ...catalog, chat: [{ ...catalog.chat[0], rates: { input: 1, output: 1 } }] },
+  };
+  let calls = 0;
+  try {
+    const response = await chat(request({ kind: "structured" }), "a", limits, config, (_, id) =>
+      mock(async function* (req) {
+        calls++;
+        yield {
+          type: "usage",
+          usage: { input: 4, output: 2, total: 6, cost: { amount: 1, currency: "EUR" } },
+        };
+        const value = calls === 1 ? "{}" : '{"title":"OK","summary":"Hello"}';
+        for await (const event of jsonReply(value)(req)) {
+          if (event.type === "usage" && calls === 1) event.usage.cost = { amount: 0.0001, currency: "EUR" };
+          yield event;
+        }
+      })(id),
+    );
+    const done = JSON.parse((await response.text()).trim().split("\n").at(-1)!);
+    expect(calls).toBe(2);
+    expect(done.price.source).toBe("mixed");
+    expect(done.price.amount).toBeCloseTo(0.000114, 10);
+    expect(limits.remaining("a")).toBe(28);
+    expect(limits.take("b", undefined, 9887)).toMatchObject({ reason: "budget" });
+    expect(limits.take("b", undefined, 9886)).not.toHaveProperty("reason");
+  } finally {
+    limits.close();
+  }
+});
+
+test("optional cost mapping validates configuration and stays out of the public model list", () => {
+  const env = { BASE_URL: "https://example.test/v1", CHAT_MODELS: "one" };
+  const mapping = { COST_FIELD: "billing.amount", COST_UNITS_PER_EUR: "1000000" };
+  const config = demoConfig({ ...env, ...mapping }, "unused");
+  expect(config.access.readCost?.({ billing: { amount: 126 } })).toEqual({
+    amount: 0.000126,
+    currency: "EUR",
+  });
+  expect(JSON.stringify(config.catalog)).not.toContain("billing");
+  for (const changes of [
+    { COST_FIELD: "cost" },
+    { ...mapping, COST_FIELD: "." },
+    { ...mapping, COST_UNITS_PER_EUR: "0" },
+  ])
+    expect(() => demoConfig({ ...env, ...changes }, "unused")).toThrow("COST_FIELD");
+});
+
+const config = {
+  clock: true,
+  context: true,
+  discovery: true,
+  meter: true,
+  automatic: true,
+  agent: false,
+  threshold: 0.1,
+  prompt: "Keep order IDs",
+  model: "text",
+};
+const previous = [{ question: "Keep these notes", answer: "Order #12. ".repeat(310) }];
+test("summary provider is allowlisted, isolated from tools and metered separately", async () => {
+  const limits = createLimits(":memory:", 10);
+  const gateway = {
+    ...demoGateway,
+    catalog: {
+      ...catalog,
+      chat: catalog.chat.map((m, i) => ({ ...m, rates: { input: i + 1, output: i + 1 } })),
+    },
+  };
+  const unknown = await chat(request({ context: { ...config, model: "unknown" } }), "a", limits, gateway);
+  expect(unknown.status).toBe(400);
+  const calls: string[] = [];
+  const response = await chat(
+    request({ kind: "agent", history: previous, context: config }),
+    "a",
+    limits,
+    gateway,
+    (_, id) =>
+      mock(async function* (req) {
+        calls.push(id);
+        if (id === "text") {
+          expect(req.tools).toBeUndefined();
+          expect(req.systemPrompt).toContain("Keep order IDs");
+          expect(req.maxOutputTokens).toBe(1024);
+          yield* jsonReply("Order #12")(req);
+        } else {
+          expect(req.systemPrompt).not.toContain("Keep order IDs");
+          expect(req.tools?.map((t) => t.name)).toEqual([
+            "get_time",
+            "context",
+            "search_tools",
+            "load_tools",
+          ]);
+          expect(JSON.stringify(req.messages)).not.toContain("Keep these notes");
+          expect(JSON.stringify(req.messages)).toContain("Order #12");
+          yield* jsonReply("Done")(req);
+        }
+      })(id),
+  );
+  const chunks = (await response.text())
+    .trim()
+    .split("\n")
+    .map((row) => JSON.parse(row));
+  expect(calls).toEqual(["text", "vision"]);
+  expect(chunks[1]).toMatchObject({ type: "summary", count: 1, text: "Order #12" });
+  expect(chunks.at(-1)).toMatchObject({
+    type: "done",
+    calls: 2,
+    total: 28,
+    compaction: { tokens: 14, model: "Text", applied: true },
+  });
+  expect(chunks.at(-1).price.amount).toBeCloseTo(0.000042, 10);
+  expect(limits.remaining("a")).toBe(28);
+  limits.close();
+});
+
+test("reject malformed tool history and never execute submitted calls", async () => {
+  const limits = createLimits(":memory:", 2);
+  const record = { name: "get_time", ref: "abc", args: "{}", result: "old", hidden: true, error: false };
+  const body = (tools: unknown[]) =>
+    request({ kind: "agent", history: [{ question: "q", answer: "a", tools }] });
+  for (const tools of [[record, record], [{ ...record, name: "shell" }], [{ ...record, args: "not JSON" }]]) {
+    expect((await chat(body(tools), "a", limits, demoGateway)).status).toBe(400);
+  }
+  const response = await chat(body([record]), "a", limits, demoGateway, (_, id) =>
+    mock(async function* (req) {
+      expect(req.messages[2]).toMatchObject({ role: "tool_result", result: { hidden: true, ref: "abc" } });
+      yield* jsonReply("ok")(req);
+    })(id),
+  );
+  expect(await response.text()).toContain('"calls":1');
+  expect(limits.remaining("a")).toBe(29);
+  limits.close();
+});
+
+test("a summary cannot bypass follow-up quota", async () => {
+  const limits = createLimits(":memory:", 1);
+  const calls: string[] = [];
+  const response = await chat(
+    request({ kind: "agent", history: previous, context: config }),
+    "a",
+    limits,
+    demoGateway,
+    (_, id) =>
+      mock(async function* (req) {
+        calls.push(id);
+        yield* jsonReply("ok")(req);
+      })(id),
+  );
+  expect(await response.text()).toContain('"reason":"budget"');
+  expect(calls).toEqual(["text"]);
+  limits.close();
+});
+
+test("the stream continues across a recoverable context overflow", async () => {
+  const limits = createLimits(":memory:", 4);
+  const calls: string[] = [];
+  const response = await chat(
+    request({ kind: "agent", history: previous, context: { ...config, threshold: 0.95 } }),
+    "a",
+    limits,
+    demoGateway,
+    (_, id) =>
+      mock(async function* (req) {
+        calls.push(id);
+        if (calls.length === 1) {
+          yield {
+            type: "issue",
+            issue: { kind: "provider_error", message: "overflow", retryable: false, contextOverflow: true },
+          };
+          return;
+        }
+        yield* jsonReply(id === "text" ? "Order #12" : "ok")(req);
+      })(id),
+  );
+  const rows = (await response.text())
+    .trim()
+    .split("\n")
+    .map((row) => JSON.parse(row));
+  expect(calls).toEqual(["vision", "text", "vision"]);
+  expect(rows.at(-1)).toMatchObject({
+    type: "done",
+    calls: 3,
+    compaction: { applied: true, reason: "overflow" },
+  });
+  limits.close();
+});
+
+test("a failed automatic summary stops the progress indicator before the original chat continues", async () => {
+  const limits = createLimits(":memory:", 4);
+  const response = await chat(
+    request({ kind: "agent", history: previous, context: config }),
+    "a",
+    limits,
+    demoGateway,
+    (_, id) =>
+      mock(async function* (req) {
+        if (id === "text") {
+          yield { type: "usage", finishReason: "max_tokens", usage: { input: 8, output: 4, total: 12 } };
+          return;
+        }
+        expect(JSON.stringify(req.messages)).toContain("Keep these notes");
+        yield* jsonReply("OK")(req);
+      })(id),
+  );
+  const rows = (await response.text())
+    .trim()
+    .split("\n")
+    .map((row) => JSON.parse(row));
+  expect(rows.slice(0, 3)).toMatchObject([
+    { type: "compacting", active: true },
+    { type: "compacting", active: false },
+    { type: "text" },
+  ]);
+  expect(rows.at(-1)).toMatchObject({ type: "done", calls: 2, compaction: { applied: false } });
+  limits.close();
+});
+
+test("restoring a chat keeps the context read reference without replaying its copy of hidden text", async () => {
+  const limits = createLimits(":memory:", 5);
+  const tools = [
+    { name: "get_time", ref: "first", args: "{}", result: "full-only", hidden: true, error: false },
+    {
+      name: "context",
+      ref: "read",
+      args: '{"action":"read","ref":"first"}',
+      result: '{"text":"full-only"}',
+      hidden: false,
+      error: false,
+    },
+  ];
+  const response = await chat(
+    request({ kind: "agent", history: [{ question: "read", answer: "ok", tools }] }),
+    "a",
+    limits,
+    demoGateway,
+    (_, id) =>
+      mock(async function* (req) {
+        expect(JSON.stringify(req.messages)).not.toContain("full-only");
+        expect(req.messages[4]).toMatchObject({ result: { action: "read", ref: "first" } });
+        yield* jsonReply("ok")(req);
+      })(id),
+  );
+  expect(await response.text()).toContain('"calls":1');
+  limits.close();
+});
+
+test("failed summary cannot borrow an earlier turn's price or leave a partial total", async () => {
+  const limits = createLimits(":memory:", 100);
+  const gateway = {
+    ...demoGateway,
+    catalog: { ...catalog, chat: catalog.chat.map((m) => ({ ...m, rates: { input: 1, output: 1 } })) },
+  };
+  let main = 0;
+  const response = await chat(
+    request({ kind: "agent", prompt: "x".repeat(1900), context: config }),
+    "a",
+    limits,
+    gateway,
+    (_, id) =>
+      mock(async function* (req) {
+        if (id === "text") {
+          yield { type: "issue", issue: { kind: "provider_error", message: "unavailable", retryable: true } };
+          return;
+        }
+        if (++main === 3) return yield* jsonReply("OK")(req);
+        const callId = "c" + main;
+        yield { type: "block_start", kind: "tool_call", blockId: callId, index: 0, callId, name: "get_time" };
+        yield {
+          type: "block_end",
+          blockId: callId,
+          index: 0,
+          block: { type: "tool_call", id: callId, name: "get_time", args: {} },
+        };
+        yield { type: "usage", finishReason: "tool_use", usage: { input: 1000, output: 10, total: 1010 } };
+      })(id),
+  );
+  const result = JSON.parse((await response.text()).trim().split("\n").at(-1)!);
+  expect(result).toMatchObject({ type: "done", calls: 4, price: null, compaction: { applied: false } });
+  expect(result.compaction).not.toHaveProperty("price");
+  expect(limits.remaining("a")).toBe(26);
+  limits.close();
+});
+
+test("oversized automatic summary is rejected before use while the chat continues", async () => {
+  const limits = createLimits(":memory:", 10);
+  const history = [{ question: "Original task", answer: "x".repeat(6000) }];
+  const response = await chat(
+    request({ kind: "agent", history, context: config }),
+    "a",
+    limits,
+    demoGateway,
+    (_, id) =>
+      mock(async function* (req) {
+        if (id === "text") return yield* jsonReply("y".repeat(4001))(req);
+        expect(JSON.stringify(req.messages)).toContain("Original task");
+        yield* jsonReply("OK")(req);
+      })(id),
+  );
+  const rows = (await response.text())
+    .trim()
+    .split("\n")
+    .map((row) => JSON.parse(row));
+  expect(rows.at(-1)).toMatchObject({ type: "done", calls: 2, compaction: { applied: false } });
+  expect(rows.some((r) => r.type === "summary")).toBe(false);
+  limits.close();
+});
+
+test.each([0, 1, 4])(
+  "the agent saves the last call for its answer with %i calls already used",
+  async (used) => {
+    jest.setSystemTime(new Date(now * 1000));
+    try {
+      const limits = createLimits(":memory:", 30);
+      const calls: string[] = [];
+      const gateway = (_: unknown, id: string) =>
+        mock(async function* (req) {
+          calls.push(id);
+          if (id === "text") return yield* jsonReply("order 12")(req);
+          if (!req.tools?.length) return yield* jsonReply("answer")(req);
+          const callId = "c" + calls.length;
+          yield {
+            type: "block_start",
+            kind: "tool_call",
+            blockId: callId,
+            index: 0,
+            callId,
+            name: "get_time",
+          };
+          yield {
+            type: "block_end",
+            blockId: callId,
+            index: 0,
+            block: { type: "tool_call", id: callId, name: "get_time", args: {} },
+          };
+          const input = used === 1 ? 1000 : 10;
+          yield { type: "usage", finishReason: "tool_use", usage: { input, output: 2, total: input + 2 } };
+        })(id);
+      const run = () =>
+        chat(
+          request({ kind: "agent", history: previous, context: config }),
+          "a",
+          limits,
+          demoGateway,
+          gateway,
+        );
+      for (let i = 0; i < used; i++) slot(limits, "a").release();
+      const response = await run();
+      const body = await response.text();
+      expect(body).toContain('"text":"answer"');
+      if (used === 1) {
+        const result = JSON.parse(body.trim().split("\n").at(-1)!);
+        expect(result.compaction).toMatchObject({ applied: true, tokens: 14 });
+      }
+      expect(calls).toEqual(used === 4 ? ["vision"] : ["text", ...Array(4 - used).fill("vision")]);
+      expect((await run()).status).toBe(429);
+      limits.close();
+    } finally {
+      jest.useRealTimers();
+    }
+  },
+);

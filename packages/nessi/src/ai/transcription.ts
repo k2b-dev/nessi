@@ -1,4 +1,4 @@
-import type { Usage } from "./types.js";
+import type { Usage, UsageCost } from "./types.js";
 
 export type TranscriptionRequest = {
   file: Blob;
@@ -13,6 +13,7 @@ export type TranscriptionRequest = {
 
 export type TranscriptionResult = {
   text: string;
+  cost?: UsageCost;
 };
 
 export type TranscriptionProvider = {

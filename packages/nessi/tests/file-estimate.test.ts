@@ -1,6 +1,6 @@
+import { previousExchange } from "./mock-provider.js";
 import { describe, expect, it } from "bun:test";
 import { nessi } from "../src/nessi.js";
-import { memoryStore } from "../src/stores.js";
 import type { Message } from "../src/types.js";
 import { estimateTokens, FILE_PART_TOKEN_ESTIMATE } from "../src/utils.js";
 import { mockProvider } from "./mock-provider.js";
@@ -32,23 +32,19 @@ describe("context estimate for files", () => {
   });
 
   it("does not force compaction for one large image in a 128k context", async () => {
-    let compactContext: { force: boolean; fillRatio?: number } | undefined;
+    let called = false;
     const provider = mockProvider(
       [{ type: "text", delta: "A cat." }, { type: "usage", usage: { input: 10, output: 2, total: 12 }, finishReason: "stop" }],
       { contextWindow: 128_000 },
     );
-    const store = memoryStore();
+    const store = await previousExchange();
     await store.append(withImage[0]!);
     for await (const _event of nessi({
       provider,
       store,
       systemPrompt: "test",
-      compact: (context) => {
-        compactContext = { force: context.force, fillRatio: context.fillRatio };
-        return null;
-      },
+      compaction: () => { called = true; return {}; },
     })) { /* drain */ }
-    expect(compactContext?.force).toBe(false);
-    expect(compactContext?.fillRatio).toBeLessThan(0.1);
+    expect(called).toBe(false);
   });
 });

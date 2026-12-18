@@ -5,35 +5,35 @@
 import type {
   InboundEvent,
   LoopToolCallAggregate,
-  Message,
+  CompactionReason,
   NessiIssue,
   NessiLoop,
   NessiOptions,
   OutboundEvent,
   StoreEntry,
+  Tool,
   Usage,
   UserMessage,
 } from "./types.js";
-import { runCompaction } from "./compact.js";
+import { bindTools, isBuiltin, project, withMeter, type ToolRuntime } from "./context.js";
+import { prefixEnd, rejectLegacy, runCompaction } from "./compact.js";
 import { createLoopEvents } from "./loop-events.js";
 import { createActions } from "./actions.js";
 import { createToolRunner, createToolSnapshot, planToolCalls, type ToolSnapshot } from "./tool-calls.js";
 import { coalesceOutboundEvents } from "./coalesce.js";
 import { readProviderTurn, runtimeIssue } from "./provider-turn.js";
+import { ProviderError } from "./ai/shared/errors.js";
 import { buildAssistantMessageFromContent } from "./ai/shared/messages.js";
 import {
   followAbortSignal,
-  closeUnansweredToolCalls,
   createLoopId,
   estimateContextTokens,
   isMalformedCallId,
   malformedCallName,
   malformedCallResult,
   newMalformedCallId,
-  projectHistoricalToolResults,
   rejectRemovedOptions,
   toErrorMessage,
-  truncateToolResults,
   zeroUsage,
 } from "./utils.js";
 
@@ -82,6 +82,7 @@ const trailingMalformedTurns = (entries: StoreEntry[]): number => {
 };
 
 export const nessi = (options: NessiOptions): NessiLoop => {
+  rejectLegacy(options);
   rejectRemovedOptions(options, {
     creditStore: "Check budgets in the application, for example from loop_end.aggregate.usage.",
     disableReasoning: 'Use reasoningEffort: "none".',
@@ -94,7 +95,7 @@ export const nessi = (options: NessiOptions): NessiLoop => {
     systemPrompt,
     tools: toolSource = [],
     store,
-    compact,
+    compaction, compactionThreshold = 0.85, meter,
     steering,
     maxTurns = Infinity,
     temperature,
@@ -133,10 +134,27 @@ export const nessi = (options: NessiOptions): NessiLoop => {
 
   const signal = abortController.signal;
 
-  const toolResolver = typeof toolSource === "function" ? toolSource : undefined;
-  const staticToolSnapshot = toolResolver ? undefined : createToolSnapshot(toolSource);
-  const resolveToolSnapshot = async (): Promise<ToolSnapshot> =>
-    staticToolSnapshot ?? createToolSnapshot(await toolResolver!());
+  if (compactionThreshold !== false && !(compactionThreshold > 0 && compactionThreshold <= 1)) {
+    throw TypeError("compactionThreshold must be between 0 (exclusive) and 1.");
+  }
+  let pending: { focus?: string } | undefined;
+  let attemptedThrough: number | undefined;
+  let retryOnOverflow = false;
+  let availableThrough: number | undefined;
+  const runtime: ToolRuntime = {
+    store, loopId, entries: [],
+    requestCompact: compaction ? focus => {
+      if (pending || availableThrough === undefined || attemptedThrough === availableThrough) return false;
+      pending = { focus };
+      return true;
+    } : undefined,
+  };
+  const staticTools = typeof toolSource === "function" ? undefined : [...toolSource];
+  const initial = staticTools ? createToolSnapshot(bindTools(staticTools, runtime)) : undefined;
+  const needsBinding = staticTools?.some(isBuiltin);
+  const resolveTools = typeof toolSource === "function" ? toolSource : () => staticTools!;
+  const snapshot = (tools: Tool[]): ToolSnapshot =>
+    initial && !needsBinding ? initial : createToolSnapshot(bindTools(tools, runtime));
 
   async function* applyPendingSteering(): AsyncGenerator<OutboundEvent, boolean> {
     const pending = steerQueue.splice(0);
@@ -149,7 +167,7 @@ export const nessi = (options: NessiOptions): NessiLoop => {
     for (const text of pending) {
       if (!text.trim()) continue;
       const steerMessage: UserMessage = { role: "user", content: [{ type: "text", text }] };
-      await store.append(steerMessage);
+      await store.append(steerMessage, { steering: true });
       applied = true;
       yield { type: "steer_applied", agentId, loopId, message: text };
     }
@@ -157,21 +175,33 @@ export const nessi = (options: NessiOptions): NessiLoop => {
   }
 
   const { runCalls, resumePendingToolCalls } = createToolRunner(
-    log, store, signal, actions, resolveToolSnapshot, maxParallelToolCalls,
+    log, store, signal, actions, async () => snapshot(await resolveTools()), maxParallelToolCalls,
   );
 
-  async function* tryCompact(entries: StoreEntry[], force: boolean, fillRatio?: number) {
-    if (!compact) return false;
+  async function* tryCompact(entries: StoreEntry[], reason: CompactionReason, estimatedTokens: number, fillRatio?: number) {
+    const overflow = reason === "overflow";
+    const end = prefixEnd(entries, overflow);
+    if (!compaction || !end) return false;
+    const through = entries[end - 1]!.seq;
+    if (attemptedThrough === through && !(overflow && retryOnOverflow)) return false;
+    attemptedThrough = through;
+    retryOnOverflow = false;
+    const focus = pending?.focus;
+    pending = undefined;
+    const started = Date.now();
     try {
-      return yield* runCompaction(compact, {
-        entries, store, provider, usage: lastUsage, force, fillRatio, signal, reasoningEffort, extraBody,
-      }, { agentId, loopId });
+      return yield* runCompaction(compaction, {
+        agentId, loopId, provider, reason, signal, estimatedTokens, fillRatio, focus,
+      }, entries, store, log.compactions, maxToolResultChars, end);
     } catch (error) {
       if (signal.aborted) throw error;
+      retryOnOverflow = !overflow && error instanceof ProviderError && error.retryable && !error.retryAfterMs;
       const issue = runtimeIssue(new Error(`Compaction failed: ${toErrorMessage(error)}`));
       recordIssue(issue);
       yield issueEvent(issue);
-      return "failed" as const;
+      return false;
+    } finally {
+      timing.generationMs += Math.max(0, Date.now() - started);
     }
   }
 
@@ -181,14 +211,6 @@ export const nessi = (options: NessiOptions): NessiLoop => {
     let compactionRetried = false;
     let consecutiveMalformedTurns = 0;
     let done = false;
-    const prepareProviderMessages = (sourceEntries: StoreEntry[]): Message[] => {
-      const rawMessages = sourceEntries.map((entry) => entry.message);
-      const projectedMessages = closeUnansweredToolCalls(projectHistoricalToolResults(rawMessages, loopId));
-      return typeof maxToolResultChars === "number"
-        ? truncateToolResults(projectedMessages, maxToolResultChars)
-        : projectedMessages;
-    };
-
     timing.loopStartedAt = Date.now();
     yield { type: "loop_start", agentId, loopId };
 
@@ -203,6 +225,8 @@ export const nessi = (options: NessiOptions): NessiLoop => {
       } else {
         const resumeCtx = { turnId: createTurnId(attemptId, eventTurnIndex, "resume"), turnIndex: eventTurnIndex };
         const entries = await store.load();
+        availableThrough = entries[prefixEnd(entries) - 1]?.seq;
+        runtime.entries = entries;
         consecutiveMalformedTurns = trailingMalformedTurns(entries);
         done = yield* resumePendingToolCalls(entries, resumeCtx);
         actions.clear();
@@ -242,28 +266,35 @@ export const nessi = (options: NessiOptions): NessiLoop => {
           return;
         }
 
-        const toolSnapshot = await resolveToolSnapshot();
-        const providerTools = toolSnapshot.providerTools;
-
         let entries = await store.load();
-        let messages = prepareProviderMessages(entries);
-        const contextWindow = provider.contextWindow;
-        const computeFillRatio = (providerMessages: Message[]) => {
-          if (typeof contextWindow !== "number" || contextWindow <= 0) return undefined;
-          const estimatedTokens = estimateContextTokens(providerMessages, { systemPrompt, tools: providerTools });
-          const tokens = lastUsage.input > 0 ? Math.max(lastUsage.input, estimatedTokens) : estimatedTokens;
-          return tokens / contextWindow;
-        };
+        runtime.entries = entries;
+        const tools = await resolveTools();
+        let toolSnapshot = snapshot(tools);
 
-        if (compact && !compactionRetried) {
-          const fillRatio = computeFillRatio(messages);
-          const shouldForce = typeof fillRatio === "number" && fillRatio >= 0.85;
-          // A failed summarizer may already have written to the store.
-          const reload = yield* tryCompact(entries, shouldForce, fillRatio);
-          if (reload !== false) {
+        let messages = project(entries, loopId, maxToolResultChars);
+        const window = provider.contextWindow;
+        const estimate = () => estimateContextTokens(messages, { systemPrompt, tools: toolSnapshot.providerTools });
+        let estimatedTokens = compaction || meter ? estimate() : 0;
+        const fillRatio = window && window > 0 ? Math.max(lastUsage.input, estimatedTokens) / window : undefined;
+        availableThrough = compaction ? entries[prefixEnd(entries) - 1]?.seq : undefined;
+        const automatic = compactionThreshold !== false && fillRatio !== undefined && fillRatio >= compactionThreshold;
+        if (compaction && !compactionRetried && (pending || automatic)) {
+          if (yield* tryCompact(entries, pending ? "agent" : "automatic", estimatedTokens, fillRatio)) {
             entries = await store.load();
-            messages = prepareProviderMessages(entries);
+            // A summary may remove a load_tools result. Rebind the same authorized catalog.
+            runtime.entries = entries;
+            toolSnapshot = snapshot(tools);
+            messages = project(entries, loopId, maxToolResultChars);
+            estimatedTokens = estimate();
+            availableThrough = undefined;
           }
+        }
+        if (meter) {
+          messages = withMeter(messages, meter, {
+            estimatedTokens, window, turns: providerTurn,
+            remaining: Number.isFinite(maxTurns) ? maxTurns - providerTurn : undefined,
+            elapsedMs: Date.now() - timing.loopStartedAt, usage: log.snapshotAggregate().usage,
+          });
         }
 
         signal.throwIfAborted();
@@ -272,17 +303,14 @@ export const nessi = (options: NessiOptions): NessiLoop => {
         yield { type: "turn_start", agentId, loopId, ...turnCtx };
 
         const turn = yield* readProviderTurn(log, turnCtx, store, provider, {
-          systemPrompt, messages, tools: providerTools, temperature, maxOutputTokens,
+          systemPrompt, messages, tools: toolSnapshot.providerTools, temperature, maxOutputTokens,
           reasoningEffort, extraBody, signal, ...(toolArgsPreview !== undefined ? { toolArgsPreview } : {}),
         });
         if (turn.kind === "overflow") {
           const { overflowRatio } = turn;
-          if (compact && !compactionRetried) {
-            const estimatedFillRatio = computeFillRatio(messages);
-            const fillRatio = typeof overflowRatio === "number"
-              ? Math.max(estimatedFillRatio ?? 0, overflowRatio)
-              : estimatedFillRatio;
-            const applied = yield* tryCompact(entries, true, fillRatio);
+          if (compaction && !compactionRetried) {
+            const ratio = overflowRatio === undefined ? fillRatio : Math.max(overflowRatio, fillRatio ?? 0);
+            const applied = yield* tryCompact(entries, "overflow", estimatedTokens, ratio);
             signal.throwIfAborted();
             if (applied === true) {
               compactionRetried = true;

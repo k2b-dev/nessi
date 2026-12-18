@@ -38,6 +38,7 @@ const packageJson = {
       import: "./index.js",
       types: "./index.d.ts",
     },
+    "./tools": { types: "./builtins.d.ts", import: "./builtins.js" },
     "./ai": {
       import: "./ai/index.js",
       types: "./ai/index.d.ts",

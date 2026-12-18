@@ -117,3 +117,12 @@ export function streamFromResult(result: GenerateResult): AsyncIterable<StreamEv
 export async function* resultStream(produce: () => GenerateResult | Promise<GenerateResult>): AsyncIterable<StreamEvent> {
   yield* streamFromResult(await produce());
 }
+
+import { memoryStore } from "../src/stores.js";
+export async function previousExchange() {
+  const store = memoryStore();
+  await store.append({ role: "user", content: ["Earlier task"] });
+  await store.append({ role: "assistant", content: [{ type: "text", text: "Earlier result. ".repeat(20) }] });
+  return store;
+}
+export const summarySettings = () => ({ provider: mockProvider([{ type: "text", delta: "Earlier result." }, { type: "usage", usage: { input: 10, output: 1, total: 11 }, finishReason: "stop" }]) });

@@ -8,7 +8,7 @@ import { openSSEStream } from "../shared/stream-helpers.js";
 import { normalizeProviderStream } from "../shared/tool-stream-normalizer.js";
 import { createStrictToolCallIdFactory, fallbackToolCallPrefix } from "../shared/tool-call-ids.js";
 import { toOpenAITools } from "../shared/tools.js";
-import { makeUsage } from "../shared/usage.js";
+import { makeUsage, reportedCost } from "../shared/usage.js";
 import type {
   AssistantStopReason,
   GenerateRequest,
@@ -84,7 +84,12 @@ type SSEChunk = {
   usage?: {
     /** Includes `prompt_tokens_details.cached_tokens`. */
     prompt_tokens?: number;
-    prompt_tokens_details?: { cached_tokens?: number } | null;
+    prompt_tokens_details?: {
+      cached_tokens?: number;
+      cache_write_tokens?: number;
+      cache_creation_tokens?: number;
+      created_cache_tokens?: number;
+    } | null;
     /** Includes `reasoning_tokens` in `completion_tokens`. */
     completion_tokens_details?: { reasoning_tokens?: number } | null;
     completion_tokens?: number;
@@ -241,13 +246,18 @@ const convertMessages = (messages: Message[], systemPrompt: string | undefined, 
   return result;
 };
 
-const usageFromChunk = (chunk: SSEChunk): Usage | undefined => {
+const usageFromChunk = (chunk: SSEChunk, readCost: OpenAICompatibleConfig["readCost"]): Usage | undefined => {
   if (!chunk.usage) return undefined;
   const usage = makeUsage(chunk.usage.prompt_tokens ?? 0, chunk.usage.completion_tokens ?? 0);
-  const cacheRead = chunk.usage.prompt_tokens_details?.cached_tokens;
-  if (typeof cacheRead === "number") usage.cacheRead = cacheRead;
+  const details = chunk.usage.prompt_tokens_details;
+  const cacheRead = details?.cached_tokens;
+  const cacheWrite = details?.cache_write_tokens ?? details?.cache_creation_tokens ?? details?.created_cache_tokens;
+  if (cacheRead !== undefined && Number.isSafeInteger(cacheRead) && cacheRead >= 0) usage.cacheRead = cacheRead;
+  if (cacheWrite !== undefined && Number.isSafeInteger(cacheWrite) && cacheWrite >= 0) usage.cacheWrite = cacheWrite;
+  const cost = reportedCost(chunk.usage, readCost);
+  if (cost) usage.cost = cost;
   const reasoning = chunk.usage.completion_tokens_details?.reasoning_tokens;
-  if (typeof reasoning === "number") usage.reasoning = reasoning;
+  if (reasoning !== undefined && Number.isSafeInteger(reasoning) && reasoning >= 0) usage.reasoning = reasoning;
   return usage;
 };
 
@@ -425,14 +435,14 @@ export const openAICompatible = (config: OpenAICompatibleConfig): Provider => {
         const envelope = errorEnvelope(`${config.name} stream`, chunk);
         if (envelope) {
           yield* contentSpans(contentReasoning.flush(true));
-          const usage = usageFromChunk(chunk) ?? latestUsage;
+          const usage = usageFromChunk(chunk, config.readCost) ?? latestUsage;
           if (usage) yield { type: "usage", usage };
           yield { type: "error", ...envelope };
           return;
         }
 
         const choice = chunk.choices?.[0];
-        const usage = usageFromChunk(chunk);
+        const usage = usageFromChunk(chunk, config.readCost);
         if (usage) {
           latestUsage = usage;
           // Mid-answer snapshots survive a later disconnect. Footer usage goes on the final event.

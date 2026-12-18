@@ -1,3 +1,4 @@
+import { previousExchange, summarySettings } from "./mock-provider.js";
 import { describe, it, expect, jest } from "bun:test";
 import { z } from "zod";
 import { nessi } from "../src/nessi.js";
@@ -280,10 +281,10 @@ describe("nessi loop lifecycle", () => {
         { type: "text", delta: "Done." },
         { type: "usage", usage: { input: 1, output: 1, total: 2 } },
       ]),
-      store: memoryStore(),
+      store: await previousExchange(),
       systemPrompt: "sys",
       input: "go",
-      compact: () => Promise.reject(new Error("summary model down")),
+      compactionThreshold: 0.0001, compaction: () => Promise.reject(new Error("summary model down")),
     }));
 
     expect(events).toContainEqual(expect.objectContaining({
@@ -293,25 +294,24 @@ describe("nessi loop lifecycle", () => {
     expect(events.at(-1)).toMatchObject({ type: "loop_end", reason: "stop" });
   });
 
-  it("hands the loop's reasoning settings to compaction", async () => {
+  it("keeps loop-specific request settings off a separate summary provider", async () => {
     let seen: { reasoningEffort?: string; extraBody?: Record<string, unknown> } = {};
     await collect(nessi({
       provider: mockProvider([
         { type: "text", delta: "Done." },
         { type: "usage", usage: { input: 1, output: 1, total: 2 } },
       ]),
-      store: memoryStore(),
+      store: await previousExchange(),
       systemPrompt: "sys",
       input: "go",
       reasoningEffort: "low",
       extraBody: { top_k: 3 },
-      compact: (ctx) => {
-        seen = { reasoningEffort: ctx.reasoningEffort, extraBody: ctx.extraBody };
-        return null;
-      },
+      compactionThreshold: 0.0001,
+      compaction: () => ({ provider: mockProvider([{ type: "text", delta: "summary" }], {
+        onRequest(request) { seen = { reasoningEffort: request.reasoningEffort, extraBody: request.extraBody }; },
+      }) }),
     }));
-
-    expect(seen).toEqual({ reasoningEffort: "low", extraBody: { top_k: 3 } });
+    expect(seen).toEqual({ reasoningEffort: undefined, extraBody: undefined });
   });
 
   it("does not append input when the signal is already aborted", async () => {
@@ -355,7 +355,7 @@ describe("nessi loop lifecycle", () => {
   });
 
   it("closes the overflowing attempt before a compaction retry and does not store it", async () => {
-    const store = memoryStore();
+    const store = await previousExchange();
     const provider = mockProviderMultiTurn((_request, callIndex) => callIndex === 0
       ? [{ type: "error", error: "context too long", retryable: false, contextOverflow: true }]
       : [{ type: "text", delta: "Done." }, { type: "usage", usage: { input: 1, output: 1, total: 2 } }]);
@@ -365,18 +365,18 @@ describe("nessi loop lifecycle", () => {
       store,
       systemPrompt: "sys",
       input: "go",
-      compact: () => Promise.resolve(),
+      compaction: summarySettings,
     }));
 
     const turnEvents = events.filter((event) => event.type === "turn_start" || event.type === "turn_end");
     expect(turnEvents.map((event) => event.type)).toEqual(["turn_start", "turn_end", "turn_start", "turn_end"]);
     expect(events.at(-1)).toMatchObject({ type: "loop_end", reason: "stop" });
-    const assistants = (await store.load()).filter((entry) => entry.message.role === "assistant");
+    const assistants = (await store.load()).filter((entry) => entry.kind === "message" && entry.message.role === "assistant");
     expect(assistants).toHaveLength(1);
   });
 
   it.each([false, true])("forwards previews of a compaction retry under the new turn (coalesce=%s)", async (coalesce) => {
-    const store = memoryStore();
+    const store = await previousExchange();
     const requested: Array<boolean | undefined> = [];
     let calls = 0;
     const provider: Provider = {
@@ -398,7 +398,7 @@ describe("nessi loop lifecycle", () => {
     const events = await collect(nessi({
       provider, store, systemPrompt: "sys", input: "go", toolArgsPreview: true,
       coalesce: coalesce ? { maxChars: 1000 } : undefined,
-      compact: () => Promise.resolve(),
+      compaction: summarySettings,
     }));
 
     expect(requested).toEqual([true, true]);
@@ -608,8 +608,8 @@ describe("nessi loop lifecycle", () => {
 
 it("reports synchronous routine compaction failures and continues with the original history", async () => {
   const events = await collect(nessi({
-    provider: mockProvider([{ type: "text", delta: "ok" }]), store: memoryStore(), input: "go", systemPrompt: "",
-    compact: () => { throw new Error("sync failure"); },
+    provider: mockProvider([{ type: "text", delta: "ok" }]), store: await previousExchange(), input: "go", systemPrompt: "",
+    compactionThreshold: 0.0001, compaction: () => { throw new Error("sync failure"); },
   }));
   expect(events.find(event => event.type === "issue")).toMatchObject({ issue: { message: "Compaction failed: sync failure" } });
   expect(events.at(-1)).toMatchObject({ reason: "stop" });

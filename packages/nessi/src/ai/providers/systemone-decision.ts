@@ -12,9 +12,11 @@ import type {
   SystemOneResponse,
 } from "../decision.js";
 import { assertHeaderValues, formatConnectionError, parseRetryAfterMs, readErrorBody, runtimeErrorCode } from "../shared/errors.js";
-import type { TransportReport } from "../types.js";
+import { reportedCost } from "../shared/usage.js";
+import type { CostReader, TransportReport } from "../types.js";
 
 export type SystemOneDecisionOptions = {
+  readCost?: CostReader;
   /** Base URL including `/v1`; `/systemone` is appended. */
   baseURL: string;
   apiKey?: string;
@@ -181,11 +183,12 @@ export const systemOneDecision = (model: string, options: SystemOneDecisionOptio
 
       const input = result.usage?.input_tokens ?? 0;
       const output = result.usage?.output_tokens ?? 0;
+      const cost = reportedCost(result.usage, options.readCost);
       return {
         model: typeof result.model === "string" ? result.model : model,
         // Each answer was validated against its question above.
         answers: answers as DecisionAnswers<TQuestions>,
-        usage: { input, output, total: input + output },
+        usage: { input, output, total: input + output, ...(cost && { cost }) },
         raw: result,
       };
     } finally {
