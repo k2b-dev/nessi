@@ -20,11 +20,14 @@ function models(key: string, value?: string): Model[] {
   const text = value?.trim();
   if (!text) return [];
   try {
-    return list.parse(
+    const models = list.parse(
       text.startsWith("[")
         ? JSON.parse(text)
         : text.split(",").map((id) => ({ id: id.trim(), name: id.trim() })),
     );
+    if (key !== "CHAT_MODELS" && models.some((m) => m.reasoningEffort !== undefined))
+      throw Error("reasoningEffort requires a chat model");
+    return models;
   } catch {
     throw Error("Invalid " + key + ". Use unique model IDs or a JSON array of model definitions.");
   }

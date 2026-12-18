@@ -83,7 +83,7 @@ export async function chat(
       }
       let limited: QuotaReason | undefined;
       try {
-        const upstream = group === "chat" ? makeProvider(access, input.model) : undefined;
+        const upstream = group === "chat" ? makeProvider(access, input.model, model.reasoningEffort) : undefined;
         const provider = upstream && {
           ...upstream,
           stream(request: Parameters<typeof upstream.stream>[0]) {
@@ -103,7 +103,9 @@ export async function chat(
           rates: model.rates,
           modelInfo: model,
           summary:
-            summary !== model ? { model: summary, provider: makeProvider(access, summary.id) } : undefined,
+            summary !== model
+              ? { model: summary, provider: makeProvider(access, summary.id, summary.reasoningEffort) }
+              : undefined,
           onCharge: slot.settle,
           remainingFollowups: slot.remainingFollowups,
           beforeNext() {
