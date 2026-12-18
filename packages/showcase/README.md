@@ -51,8 +51,13 @@ Each list also accepts a JSON array with public display names, capabilities
 and estimated rates. For example, to enable image input for one model, set
 
 ```sh
-export CHAT_MODELS='[{"id":"glm-5.3-flash","name":"GLM 5.3 Flash","limits":{"window":8192,"output":1024,"vision":true,"tools":true,"json":true},"rates":{"input":0.09,"output":0.314}}]'
+export CHAT_MODELS='[{"id":"glm-5.3-flash","name":"GLM 5.3 Flash","reasoningEffort":"low","limits":{"window":8192,"output":1024,"vision":true,"tools":true,"json":true},"rates":{"input":0.09,"output":0.314}}]'
 ```
+
+Set `reasoningEffort` per model in `CHAT_MODELS` to send `reasoning_effort`
+for chat, generation and summaries. A separate summary model uses its own
+setting. Choose a level your gateway supports from `none`, `minimal`, `low`,
+`medium`, `high`, `xhigh` and `max`. Omit the field for the provider default.
 
 Plain IDs use an 8,192-token context estimate and up to 1,024 output tokens.
 They assume tools and JSON support, with image input off and prices unknown.
@@ -86,7 +91,7 @@ an agent using a tool. If any call lacks both, the total is unavailable.
 
 ## Container
 
-The tag `playground-v3.0.0` builds `ghcr.io/k2b-dev/nessi-playground:3.0.0`
+The tag `playground-v3.0.1` builds `ghcr.io/k2b-dev/nessi-playground:3.0.1`
 for Linux on AMD64 and ARM64. Pin the image digest for deployment. The
 Playground and the npm package have separate release tags.
 

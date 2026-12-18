@@ -6,6 +6,7 @@ import {
   openAICompatibleTranscription,
   systemOneDecision,
   type Provider,
+  type ReasoningEffort,
   type Message,
   type ContentPart,
   type Usage,
@@ -28,11 +29,12 @@ import {
   type Chunk,
 } from "./models";
 
-export function chatProvider(access: Access, model: string) {
+export function chatProvider(access: Access, model: string, reasoningEffort?: ReasoningEffort) {
   return openAICompatible({
     ...access,
     name: "gateway",
     model,
+    reasoningEffort,
     compat: { maxTokensField: "max_tokens", structuredOutput: "response_format" },
     timeouts: { firstByteMs: 20000, idleMs: 15000 },
   });

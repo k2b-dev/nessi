@@ -53,6 +53,7 @@ export const modelSchema = z.object({
   id: z.string().min(1).max(128),
   name: z.string(),
   limits: capabilities.optional(),
+  reasoningEffort: z.enum(["none", "minimal", "low", "medium", "high", "xhigh", "max"]).optional(),
   rates: ratesSchema.optional(),
 });
 export type Model = z.infer<typeof modelSchema>;

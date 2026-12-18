@@ -503,6 +503,8 @@ test("startup refuses missing, duplicated or invalid model settings", () => {
     { BASE_URL: "https://key@example.test" },
     { CHAT_MODELS: "" },
     { CHAT_MODELS: "same, same" },
+    { CHAT_MODELS: '[{"id":"a","name":"A","reasoningEffort":"typo"}]' },
+    { TRANSCRIPTION_MODELS: '[{"id":"a","name":"A","reasoningEffort":"low"}]' },
     { TRANSCRIPTION_MODELS: "[bad" },
     { DECISION_MODELS: '[{"id":"a","name":"A","apiKey":"secret"}]' },
   ])
@@ -792,6 +794,46 @@ const config = {
   model: "text",
 };
 const previous = [{ question: "Keep these notes", answer: "Order #12. ".repeat(310) }];
+test("chat and compaction send each model's configured reasoning effort to the gateway", async () => {
+  const limits = createLimits(":memory:", 10);
+  const calls: unknown[] = [];
+  const endpoint = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(req) {
+      calls.push(await req.json());
+      const chunk = { choices: [{ index: 0, delta: { content: "Order #12" }, finish_reason: "stop" }] };
+      return new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`, {
+        headers: { "Content-Type": "text/event-stream" },
+      });
+    },
+  });
+  try {
+    const gateway = demoConfig(
+      {
+        BASE_URL: endpoint.url.href,
+        CHAT_MODELS: JSON.stringify([
+          { id: "vision", name: "Vision", reasoningEffort: "low" },
+          { id: "text", name: "Text", reasoningEffort: "minimal" },
+          { id: "plain", name: "Default" },
+        ]),
+      },
+      "unused",
+    );
+    expect((await chat(request({ reasoningEffort: "max" }), "a", limits, gateway)).status).toBe(400);
+    const res = await chat(request({ kind: "agent", history: previous, context: config }), "a", limits, gateway);
+    expect(await res.text()).toContain('"type":"summary"');
+    await (await chat(request({ model: "plain" }), "a", limits, gateway)).text();
+    expect(calls).toHaveLength(3);
+    expect(calls[0]).toMatchObject({ model: "text", reasoning_effort: "minimal" });
+    expect(calls[1]).toMatchObject({ model: "vision", reasoning_effort: "low" });
+    expect(calls[2]).not.toHaveProperty("reasoning_effort");
+  } finally {
+    endpoint.stop(true);
+    limits.close();
+  }
+});
+
 test("summary provider is allowlisted, isolated from tools and metered separately", async () => {
   const limits = createLimits(":memory:", 10);
   const gateway = {
