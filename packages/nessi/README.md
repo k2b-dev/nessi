@@ -1,7 +1,9 @@
 # @k2b/nessi
 
-Minimal agent loop and provider adapters for TypeScript. This guide targets 3.0.
-See [Upgrading from 2.x](#upgrading-from-2x) for breaking changes.
+Minimal agent loop and provider adapters for TypeScript.
+See [Upgrading from 3.0](#upgrading-from-30) for the Nessi 4 context API
+and [Upgrading from 2.x](#upgrading-from-2x) for earlier changes.
+Try the [Playground](https://nessi.k2b.dev/).
 
 Use the package root for the managed `nessi()` loop with tools, storage, and loop metadata. Use `@k2b/nessi/ai` when an app only needs provider calls through one normalized message and stream API.
 
@@ -309,7 +311,7 @@ for it when the loop is aborted; the callback gets no signal and is not
 cancelled. If it throws or does not finish in time, Nessi stores the full
 successful result, emits a non-fatal `tool_historical_result_error` issue, and
 continues the loop; the tool does not run again. Legacy messages
-without `historicalResult` remain unchanged. `maxToolResultChars`, when set,
+without `historicalResult` remain unchanged. `context.maxToolResultChars`, when set,
 runs after this selection as the final context-size boundary.
 
 ## Steering
@@ -512,11 +514,11 @@ currency. The application owns the field mapping, units, and any rates used for 
   store that records starts.
 - An unknown finish reason, a filter or a network failure prevents tool
   execution. Repeated IDs within a response are ambiguous and fail the run.
-  Stream records and total tool argument text per response each have an
+  Stream records and total tool argument text per response each have a
   limit of 8,388,608 characters. A valid final call still works with `stop` or
   `[DONE]` alone.
 - `maxTurns` applies per prompt. Steering starts a fresh prompt budget.
-  `maxToolResultChars` now includes the omission marker. Truncation affects
+  `context.maxToolResultChars` now includes the omission marker. Truncation affects
   only the provider context. The store retains the full result.
 - For [decision models](#decision-models), replace `cloudflareDecision()`
   and its `/ai/providers/cloudflare-decision` import with `systemOneDecision()`
@@ -529,7 +531,7 @@ currency. The application owns the field mapping, units, and any rates used for 
 
 ## Upgrading from 2.x
 
-- Replace `compact: fn` and the `CompactFn` type with `compaction: true` or a
+- Replace `compact: fn` and the `CompactFn` type with `context: { compaction: true }` or a
   settings resolver. Remove `force` and `usage` from standalone `compact()` calls.
   The resolver no longer writes to the store. Move database work into the store adapter.
 - Persist the new [store fields](#store-contract-for-context-management) before
@@ -538,6 +540,15 @@ currency. The application owns the field mapping, units, and any rates used for 
   None of the built-ins, automatic summaries or runtime information are on by default.
 - Include the summarizer’s usage when enforcing budgets. The loop aggregate already
   includes it. Only add the standalone operation’s usage separately.
+
+## Upgrading from 3.0
+
+Move `compaction`, `compactionThreshold`, `maxToolResultChars` and `meter`
+into `context` on `nessi()`. On `compact()`, move `compaction` and
+`maxToolResultChars` into `context`. Both functions reject the old top-level
+options. Both accept `context.keepRecentRatio`, which defaults to 0.2.
+Use 0 for the previous minimal retention policy. The `context()` tool
+and the arguments passed to your summary resolver are unchanged.
 
 ## Built-in tools
 
@@ -550,9 +561,13 @@ function start(provider: Provider, catalog: Tool[], input: string) {
     provider, input, store: memoryStore(),
     tools: [getTime(), context(), ...toolDiscovery(catalog)],
     maxTurns: 8,
-    maxToolResultChars: 4000,
-    compaction: true,
-    meter: { context: true, turns: true },
+    context: {
+      compaction: true,
+      compactionThreshold: 0.85,
+      keepRecentRatio: 0.2,
+      maxToolResultChars: 4000,
+      meter: { context: true, turns: true },
+    },
   });
 }
 ```
@@ -562,8 +577,12 @@ function start(provider: Provider, catalog: Tool[], input: string) {
   when enabled, `compact`. Pass `context({ compact: false })` to disable requests
   from the model while keeping automatic compaction. A compact request can
   suggest a focus. Treat it as untrusted input.
-- `toolDiscovery(catalog)` exposes `search_tools` and `load_tools`. Search returns
-  at most 20 names and descriptions. Loaded tools appear on the next turn
+- `toolDiscovery(catalog)` exposes `search_tools` and `load_tools`. The model can
+  search once with `{ "query": ["current time", "chart", "file"] }` or pass a
+  single string. A batch accepts 1–10 nonblank strings, up to 200 characters
+  each. Any word can match part of a name or description, regardless of case.
+  Search returns up to 20 unique matches in catalog order. An empty string
+  lists the first 20 tools. Loaded tools appear on the next turn
   while their successful load is in active history. Pass only authorized tools.
   For changing permissions, rebuild the catalog in your per-turn tool resolver.
   Check permissions again inside each operation. Approval and replay rules still apply.
@@ -576,7 +595,7 @@ with a marker while keeping the tool call and original value. The model can stil
 read hidden values. Never use hiding to revoke access or erase sensitive data.
 Earlier messages can contain copies of the same information.
 
-`meter: true` appends an ephemeral status message to each model request.
+`context: { meter: true }` appends an ephemeral status message to each model request.
 Choose individual fields with `context`, `usage`, `cost`, `elapsed` and `turns`.
 Context size is an estimate. Cost requires reported prices in one currency.
 The meter leaves the store and system prompt unchanged. Budget enforcement
@@ -585,14 +604,37 @@ invalidate a provider's prompt cache.
 
 ## Compaction
 
-Set `compaction: true` to use the current provider and Nessi's summary instructions.
-The default threshold is 85% of the context window. Set `compactionThreshold`
+Set `context: { compaction: true }` on `nessi()` to use the current provider and Nessi's summary instructions.
+The library leaves compaction off unless you enable it. Once enabled,
+the default threshold is 85% of the context window. Set `contextWindow` on
+`openAICompatible()` to match the endpoint's limit. The adapter assumes
+128,000 tokens if you omit it. Set `context.compactionThreshold`
 to a fraction in (0, 1] or `false` to disable the threshold. When compaction
 is enabled, an overflow can trigger one retry after a successful summary.
 Overflow recovery includes older complete tool batches in the current task.
 It can retry a summary at the same checkpoint once after a transient provider
 failure with no requested delay. The agent can request compaction through
 `context()` at a tool batch boundary.
+
+`context.keepRecentRatio` targets a fraction of the **main model's context
+window** for recent messages. The default 0.2 targets about 20,000 tokens in
+a 100,000-token window, even if a different model writes the summary. The
+summary, tool schemas and system prompt take additional space. Nessi estimates
+the recent messages after applying visibility and tool result limits.
+
+Automatic summaries target at most half the trigger threshold to make room
+for new turns. For example, a 10% trigger caps the automatic target at 5%.
+Manual and agent-requested summaries use the full configured target.
+
+Choose a value from 0 to 1. Nessi keeps the newest exchange and adds whole
+earlier exchanges that fit, leaving at least one exchange to summarize.
+Within a single long task it keeps the request, steering and most recent tool
+batch together. These can exceed the target. A ratio of 0 or an unknown
+window keeps only the protected part. An overflow can override the target
+to recover space. If no safe cut exists, the summary model is never called.
+
+Standalone `compact()` enables compaction by default and uses the same
+retention policy. The threshold and meter apply only to `nessi()`.
 
 For settings from a database, provide a synchronous or asynchronous resolver.
 Nessi calls it only when there is a prefix to summarize.
@@ -606,7 +648,7 @@ function summarize(store: SessionStore, provider: Provider,
     prompt: await getPrompt(agentId, signal),
     maxOutputTokens: 1024,
   });
-  return compact({ store, provider, compaction });
+  return compact({ store, provider, context: { compaction, keepRecentRatio: 0.2 } });
 }
 ```
 
@@ -678,7 +720,9 @@ pass a request `signal` (for example `AbortSignal.timeout(ms)`).
 could not build and never sent), `retryable`, and, when known, `status`,
 `code`, `retryAfterMs`, `contextOverflow`, `overflowRatio`, and the timeout
 `scope`. The last available usage snapshot is in `error.usage`. Streaming `provider_error` issues carry the same `status`, `code`, and
-`retryAfterMs`. Nessi never retries; a caller abort throws the signal's reason.
+`retryAfterMs`. The adapter makes a single attempt. A caller abort throws
+the signal's reason. The managed loop can recover from context overflow
+through [compaction](#compaction).
 
 ### Transport report
 
@@ -772,7 +816,7 @@ implements the OpenAI-compatible `/audio/transcriptions` endpoint. Configure
 the service URL, API key and transcription model explicitly:
 
 ```ts
-import { complete, openAICompatibleTranscription } from "@k2b/nessi/ai";
+import { openAICompatibleTranscription } from "@k2b/nessi/ai";
 
 const speech = openAICompatibleTranscription("whisper-large-v3", {
   baseURL: "https://api.scaleway.ai/v1",
@@ -822,7 +866,7 @@ It streams audio to vLLM's `/v1/realtime` WebSocket and yields text as the model
 recognizes it, for example with `mistralai/Voxtral-Mini-4B-Realtime-2602`:
 
 ```ts
-import { complete, vllmRealtimeTranscription } from "@k2b/nessi/ai";
+import { vllmRealtimeTranscription } from "@k2b/nessi/ai";
 
 const speech = vllmRealtimeTranscription("voxtral-realtime", {
   baseURL: "https://vllm.example.com/v1",
@@ -949,6 +993,7 @@ const loop = nessi({ provider, store, systemPrompt, input: userMessage, tools })
 ```ts
 import { openAICompatible } from "@k2b/nessi/ai/providers/openai-compatible";
 import { openAICompatibleTranscription } from "@k2b/nessi/ai/providers/openai-compatible-transcription";
+import { vllmRealtimeTranscription } from "@k2b/nessi/ai/providers/vllm-realtime-transcription";
 import { systemOneDecision } from "@k2b/nessi/ai/providers/systemone-decision";
 ```
 
@@ -969,8 +1014,9 @@ import { systemOneDecision } from "@k2b/nessi/ai/providers/systemone-decision";
 - Pluggable session store
 - Optional history compaction
 - Standalone `compact()` loop with `loop_start`, `compaction_start`, `compaction_end`, `issue`, and `loop_end` events
-- Provider adapters with shared `complete()` and `stream()` APIs
-- Audio transcription through configurable OpenAI-compatible services
+- Chat generation with `complete(provider, request)` and `provider.stream(request)`
+- System One decisions with choice, yes/no and score questions
+- File transcription through OpenAI-compatible services and live transcription through vLLM
 - One chat adapter, `openAICompatible()`, with explicit options for OpenAI, OpenRouter, Mistral, vLLM, and other Chat Completions endpoints (see the skill's `providers.md`)
 
 ## Package layout
@@ -983,7 +1029,8 @@ import { systemOneDecision } from "@k2b/nessi/ai/providers/systemone-decision";
   Optional clock, context management and discovery tools
 
 @k2b/nessi/ai
-  Provider factories, provider types, complete(), stream(), responseFormat, transcribe()
+  Provider factories, provider types and complete()
+  Methods on the corresponding providers: stream(), transcribe(), decide()
 
 @k2b/nessi/ai/providers/*
   Focused provider entrypoints

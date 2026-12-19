@@ -1,11 +1,15 @@
 import { isIP } from "node:net";
+import { answerBrowser } from "./actions";
 import { chat } from "./chat";
 import { demoConfig, renderIndex } from "./config";
-import { createLimits, network } from "./limits";
+import { createLimits, demoBudgets, network } from "./limits";
 
 const key = process.argv.includes("--key-stdin") ? await Bun.stdin.text() : (process.env.API_KEY ?? "");
 const provider = demoConfig(process.env, key);
-const limits = createLimits(process.env.QUOTA_DB ?? "quota.sqlite", Number(process.env.DAILY_CENTS ?? 100));
+const budgets = demoBudgets(process.env, provider.catalog);
+if (!provider.access.readCost && provider.catalog.chat.some((m) => !m.rates))
+  console.warn("Chat models without rates or a cost mapping use one cent per call, including tool follow-ups.");
+const limits = createLimits(process.env.QUOTA_DB ?? "quota.sqlite", budgets.daily, budgets.network);
 const proxy = process.env.TRUST_PROXY === "1";
 const root = import.meta.dir + "/../dist";
 const files = new Map<string, { file: Blob; gzip?: Uint8Array<ArrayBuffer> }>();
@@ -26,16 +30,18 @@ const server = Bun.serve({
   idleTimeout: 60,
   async fetch(req, server) {
     const path = new URL(req.url).pathname;
-    if (path === "/api/chat" || path === "/api/quota") {
+    if (path === "/api/chat" || path === "/api/quota" || path === "/api/tool") {
       const ip = proxy
         ? req.headers.get("x-forwarded-for")?.split(",").at(-1)?.trim()
         : server.requestIP(req)?.address;
       if (!ip || !isIP(ip)) return new Response(null, { status: 403 });
+      if (path === "/api/tool") return answerBrowser(req, network(ip));
       if (path === "/api/quota")
         return Response.json(
-          { remaining: limits.remaining(network(ip)) },
+          { remainingMicros: limits.remaining(network(ip)), limitMicros: limits.networkBudget },
           { headers: { "Cache-Control": "no-store" } },
         );
+      server.timeout(req, 145);
       return chat(req, network(ip), limits, provider);
     }
     const asset = files.get(path === "/" ? "/index.html" : path);
@@ -53,7 +59,9 @@ const server = Bun.serve({
         ...(gzip ? { "Content-Encoding": "gzip" } : {}),
         "Cache-Control": path.startsWith("/assets/") ? "public, max-age=31536000, immutable" : "no-cache",
         "Content-Security-Policy":
-          "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' https:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+          path.startsWith("/assets/js-sandbox-") && path.endsWith(".js")
+            ? "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'; worker-src 'none'"
+            : "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' https:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
         "Permissions-Policy": "microphone=(self)",
         "X-Content-Type-Options": "nosniff",
         "Referrer-Policy": "no-referrer",

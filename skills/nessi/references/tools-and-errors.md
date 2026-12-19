@@ -251,7 +251,7 @@ Use `toHistoricalResult` for tools whose raw output is useful during execution
 but unnecessarily large in future loops:
 
 ```ts
-const inspectFile = defineTool({
+const inspectFileTool = defineTool({
   name: "inspect_file",
   description: "Inspect a source file.",
   inputSchema: z.object({ path: z.string() }),
@@ -275,7 +275,7 @@ callback shares the rest of the tool's `timeoutMs`; Nessi stops waiting for it
 when the loop is aborted, but the callback itself is not cancelled. If it throws or runs out of time, Nessi emits
 `tool_historical_result_error`, persists the full successful output, and
 continues without running the tool again. Tools without the callback and legacy stored
-messages are unchanged. If configured, `maxToolResultChars` truncates the
+messages are unchanged. If configured, `context.maxToolResultChars` truncates the
 selected full or historical value afterward.
 
 ## Error handling
@@ -317,8 +317,8 @@ if (
 
 `complete(provider, request)` throws a `ProviderError` on connection errors,
 non-OK HTTP responses, malformed or in-band error records, and configured
-provider timeouts. Caller cancellation throws the signal's reason instead. Nessi never
-retries; the error carries what a retry policy needs:
+provider timeouts. Caller cancellation throws the signal's reason instead.
+`complete()` makes one attempt. Use the error fields to decide whether to retry.
 
 | Field | Meaning |
 | --- | --- |
@@ -331,16 +331,17 @@ retries; the error carries what a retry policy needs:
 | `scope` | `"provider_first_byte"` or `"provider_idle"` for timeouts |
 
 ```ts
-import { complete, ProviderError } from "@k2b/nessi/ai";
+import { setTimeout as sleep } from "node:timers/promises";
+import { complete, ProviderError, type GenerateRequest, type Provider } from "@k2b/nessi/ai";
 
-try {
-  return await complete(provider, { messages, signal });
-} catch (error) {
-  if (error instanceof ProviderError && error.retryable) {
-    await sleep(error.retryAfterMs ?? backoffMs);
-    // Retry a bounded number of times.
+async function retryOnce(provider: Provider, request: GenerateRequest) {
+  try {
+    return await complete(provider, request);
+  } catch (error) {
+    if (!(error instanceof ProviderError && error.retryable) || error.contextOverflow) throw error;
+    await sleep(error.retryAfterMs ?? 1000, undefined, { signal: request.signal });
+    return complete(provider, request);
   }
-  throw error;
 }
 ```
 
@@ -383,7 +384,7 @@ const provider = openAICompatible({
 
 The browser can receive text chunks or server-sent events from your own backend without seeing provider credentials.
 
-## Optional built-ins in 3.0
+## Optional built-ins
 
 ```ts
 import { nessi, memoryStore, type Tool, type Provider } from "@k2b/nessi";
@@ -393,14 +394,19 @@ function agent(provider: Provider, authorized: () => Promise<Tool[]>, input: str
   return nessi({
     provider, store: memoryStore(), input,
     tools: async () => [getTime(), context(), ...toolDiscovery(await authorized())],
-    compaction: true, maxToolResultChars: 4000, maxTurns: 8,
-    meter: { context: true, turns: true },
+    maxTurns: 8,
+    context: {
+      compaction: true, maxToolResultChars: 4000,
+      meter: { context: true, turns: true },
+    },
   });
 }
 ```
 
 Only register tools the application needs. `get_time` defaults to UTC.
-`search_tools` searches names and descriptions. `load_tools` enables tools on
+`search_tools` accepts a string or a batch such as `{ "query": ["clock", "chart"] }`.
+Send up to 10 queries together to get up to 20 distinct matches across names
+and descriptions. An empty string lists the first 20 tools. `load_tools` enables tools on
 subsequent turns while a successful load remains in active history. The
 current authorized catalog still controls eligibility. Keep approval checks.
 

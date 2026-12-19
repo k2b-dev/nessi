@@ -8,7 +8,6 @@ import {
   Layers,
   Plus,
   SlidersHorizontal,
-  Wrench,
   X,
 } from "lucide-solid";
 import type { Settings } from "./playground";
@@ -109,7 +108,7 @@ function Popover(p: {
         onPointerEnter={() => clearTimeout(timer)}
         onPointerLeave={later}
         onClick={(e) => {
-          if (p.id === "addbox" && e.target.closest("button")) hide();
+          if ((p.id === "addbox" && e.target.closest("button")) || e.target.closest("#compact")) hide();
         }}
       >
         {p.children}
@@ -118,60 +117,79 @@ function Popover(p: {
   );
 }
 const groups = [
+  ["discovery", "search_tools", "Find tools by keyword."],
+  ["discovery", "load_tools", "Load tools into this chat."],
   ["clock", "get_time", "Read the current UTC date and time."],
+  ["javascript", "run_javascript", "Run isolated code with your approval."],
+  ["files", "create_file", "Attach downloadable text files."],
+  ["charts", "plot_chart", "Show bar, pie and line charts."],
+  ["diffs", "diff_text", "Compare two versions of text or code."],
   ["contextTools", "context", "Read, hide and restore tool results."],
-  ["discovery", "search_tools · load_tools", "Discover a calculator and sample orders."],
+  ["calculator", "calculate", "Perform basic arithmetic."],
+  ["orders", "sample_orders", "List 40 fictional orders."],
 ] as const;
+export type ToolSetting = (typeof groups)[number][0];
 export function AgentTools(p: {
   supported: boolean;
   prefs: Settings;
-  busy: boolean;
-  toggle: (key: (typeof groups)[number][0]) => void;
+  loaded: ReadonlySet<string>;
+  toggle: (key: ToolSetting) => void;
 }) {
-  const count = () =>
-    p.supported ? Number(p.prefs.clock) + Number(p.prefs.contextTools) + 2 * Number(p.prefs.discovery) : 0;
-  return (
-    <Popover
-      id="toolbox"
-      class="tool-picker"
-      disabled={p.busy}
-      label={`Tools · ${count()} enabled`}
-      trigger={
-        <>
-          <Wrench />
-          <span>Tools</span>
-          <b>{count()}</b>
-        </>
-      }
+  const enabled = (key: ToolSetting) => p.supported && p.prefs[key];
+  const toggle = (key: ToolSetting, label: string) => (
+    <button
+      class="switch"
+      role="switch"
+      aria-label={label}
+      aria-checked={enabled(key)}
+      disabled={!p.supported}
+      onClick={() => p.toggle(key)}
     >
-      <div class="tool-heading">
-        <strong>Agent tools</strong>
-        <small>{count()} enabled</small>
+      <i />
+    </button>
+  );
+  return (
+    <>
+      <div class="tool-mode">
+        <div>
+          <strong>Load tools on demand</strong>
+          <small>
+            {!p.supported
+              ? "This model doesn’t support tools."
+              : p.prefs.discovery
+                ? "The agent starts with search and load. It can add enabled tools as needed."
+                : "All enabled tools are loaded immediately."}
+          </small>
+        </div>
+        {toggle("discovery", "Load tools on demand")}
       </div>
-      <For each={groups}>
-        {([key, name, hint]) => (
-          <div class="clock-row">
-            <div>
-              <code>{name}</code>
-              <small>{hint}</small>
-            </div>
-            <button
-              class="switch"
-              role="switch"
-              aria-label={"Enable " + name}
-              aria-checked={p.supported && p.prefs[key]}
-              disabled={!p.supported || p.busy}
-              onClick={() => p.toggle(key)}
-            >
-              <i />
-            </button>
-          </div>
-        )}
-      </For>
-      <Show when={!p.supported}>
-        <small>Tool calls are off for this model.</small>
-      </Show>
-    </Popover>
+      <table class="tool-list">
+        <thead>
+          <tr>
+            <th scope="col">Tool</th>
+            <th scope="col" aria-live="polite">{p.loaded.size} loaded</th>
+            <th scope="col">{groups.filter(([key]) => enabled(key)).length} enabled</th>
+          </tr>
+        </thead>
+        <tbody>
+          <For each={groups}>
+            {([key, name, hint]) => (
+              <tr>
+                <th scope="row"><code>{name}</code><small>{hint}</small></th>
+                <td classList={{ loaded: p.loaded.has(name) }}>
+                  {p.loaded.has(name) ? "Loaded" : enabled(key) ? "On demand" : "Disabled"}
+                </td>
+                <td>
+                  {key === "discovery"
+                    ? <span title="Controlled by Load tools on demand">{enabled(key) ? "On" : "Off"}</span>
+                    : toggle(key, "Enable " + name)}
+                </td>
+              </tr>
+            )}
+          </For>
+        </tbody>
+      </table>
+    </>
   );
 }
 
@@ -179,6 +197,7 @@ const fmt = (n: number) => n.toLocaleString("en-US");
 export function ContextMeter(p: {
   used: number;
   capacity: number;
+  modelWindow?: number;
   demo: boolean;
   omitted: number;
   summary?: string;
@@ -203,7 +222,7 @@ export function ContextMeter(p: {
       }
     >
       <div class="ctx-head">
-        <strong>Context window</strong>
+        <strong>{p.demo ? "Demo context" : "Context window"}</strong>
         <b>{percent()}% used</b>
       </div>
       <div class="ctx-track">
@@ -213,10 +232,10 @@ export function ContextMeter(p: {
         <span>{usage()}</span>
         <span>{fmt(Math.max(0, p.capacity - p.used))} free</span>
       </div>
-      <small>
-        Estimated tokens including your draft.{" "}
-        {p.demo ? "Demo context includes up to five recent exchanges." : ""}
-      </small>
+      <small>Estimated tokens including your draft.</small>
+      <Show when={p.demo && p.modelWindow && p.modelWindow > p.capacity && p.modelWindow}>
+        {(size) => <small>Full model window: {fmt(size())} tokens.</small>}
+      </Show>
       <Show when={p.omitted}>
         <small>{p.omitted} older exchanges outside the demo limit.</small>
       </Show>

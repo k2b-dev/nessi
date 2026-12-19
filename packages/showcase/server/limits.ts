@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { createHmac } from "node:crypto";
 import ipaddr from "ipaddr.js";
-import { limitsFor, maxSeconds, type Model, type Protocol, type QuotaReason } from "../models";
+import { demoCallsPerMinute, limitsFor, maxSeconds, type Catalog, type Model, type Protocol, type QuotaReason } from "../models";
 
 type Rejection = { reason: QuotaReason; retry: number };
 
@@ -21,11 +21,29 @@ export function reservation(model: Model, group: Protocol, maxTokens: number) {
   return Math.max(1, Math.ceil(limitsFor(model).window * input + output));
 }
 
+export function demoBudgets(env: Record<string, string | undefined>, catalog: Catalog) {
+  const daily = Number(env.DAILY_CENTS ?? 100);
+  const network = Number(env.NETWORK_DAILY_CENTS ?? 2);
+  if (!Number.isSafeInteger(daily) || daily <= 0) throw Error("Set DAILY_CENTS to a positive integer.");
+  if (!Number.isSafeInteger(network) || network <= 0) throw Error("Set NETWORK_DAILY_CENTS to a positive integer.");
+  const available = Math.min(daily, network) * cent;
+  for (const group of ["chat", "decision", "audio"] as const) {
+    for (const model of catalog[group]) {
+      if (reservation(model, group, limitsFor(model).output) > available)
+        throw Error(`The default ${group} reservation for ${model.id} exceeds the daily budget. Check limits and rates.`);
+    }
+  }
+  return { daily, network };
+}
+
 // A reservation survives aborts, missing usage and restarts. Each call retains its own row.
-export function createLimits(file: string, dailyCents: number) {
+export function createLimits(file: string, dailyCents: number, networkCents = 2) {
   if (!Number.isSafeInteger(dailyCents) || dailyCents < 0) throw new Error("Invalid daily budget");
   const budget = dailyCents * cent;
   if (!Number.isSafeInteger(budget)) throw new Error("Invalid daily budget");
+  const networkBudget = networkCents * cent;
+  if (!Number.isSafeInteger(networkCents) || networkCents < 0 || !Number.isSafeInteger(networkBudget))
+    throw new Error("Invalid network daily budget");
   const db = new Database(file, { create: true, strict: true });
   db.run("CREATE TABLE IF NOT EXISTS calls (client TEXT NOT NULL, time INTEGER NOT NULL)");
   // Legacy calls were charged one cent. The default also keeps older servers able to insert rows.
@@ -40,6 +58,9 @@ export function createLimits(file: string, dailyCents: number) {
     "SELECT COALESCE(SUM(micros),0) n FROM calls WHERE time >= ?",
   );
   const available = (day: number) => budget - spend.get(day)!.n;
+  const clientSpend = db.prepare<{ n: number }, [string, number]>(
+    "SELECT COALESCE(SUM(micros),0) n FROM calls WHERE client = ? AND time >= ?",
+  );
   const clientCount = db.prepare<{ n: number }, [string, string, number]>(
     "SELECT count(*) n FROM calls WHERE client IN (?, ?) AND time >= ?",
   );
@@ -51,15 +72,15 @@ export function createLimits(file: string, dailyCents: number) {
     const day = now - (now % 86400);
     const key = salt.get(day)?.key;
     const client = key && createHmac("sha256", key).update(address).digest("hex");
-    const used = client ? clientCount.get(client, client, day)!.n : 0;
-    return available(day) > 0 ? Math.max(0, 30 - used) : 0;
+    const used = client ? clientSpend.get(client, day)!.n : 0;
+    return Math.max(0, Math.min(available(day), networkBudget - used));
   }
   const reserve = db.transaction(
     (
       address: string,
       now: number,
       micros: number,
-    ): Rejection | { followups: number; settle: (amount: number) => void } => {
+    ): Rejection | { followups: number; limitReason: QuotaReason; settle: (amount: number) => void } => {
       if (!Number.isSafeInteger(micros) || micros < 1) throw Error("Invalid reservation");
       const day = now - (now % 86400);
       const minute = now - 59;
@@ -71,14 +92,20 @@ export function createLimits(file: string, dailyCents: number) {
       const client = digest(salt.get(day)!.key);
       // Keep yesterday's key just long enough for the rolling minute across midnight.
       const previous = minute < day ? salt.get(day - 86400) : null;
-      const today = 30 - clientCount.get(client, client, day)!.n;
-      const recent = 5 - clientCount.get(client, previous ? digest(previous.key) : client, minute)!.n;
-      if (today <= 0) return { reason: "day", retry: day + 86400 - now };
+      const today = networkBudget - clientSpend.get(client, day)!.n;
+      const recent = demoCallsPerMinute - clientCount.get(client, previous ? digest(previous.key) : client, minute)!.n;
+      if (today < micros) return { reason: "day", retry: day + 86400 - now };
       if (recent <= 0) return { reason: "minute", retry: 60 };
       const { lastInsertRowid } = save.run(client, now, micros);
       let settled = false;
       return {
-        followups: Math.min(today, recent) - 1,
+        // Settlement can release most of the reservation before a summary is considered.
+        get followups() {
+          return Math.min(recent - 1, Math.floor(remaining(address, now) / micros));
+        },
+        get limitReason(): QuotaReason {
+          return available(day) < micros ? "budget" : remaining(address, now) < micros ? "day" : "minute";
+        },
         settle(amount) {
           if (settled || !Number.isFinite(amount) || amount < 0) return;
           // Exact micro-euro amounts such as 0.000123 may multiply to 123.00000000000001.
@@ -93,6 +120,7 @@ export function createLimits(file: string, dailyCents: number) {
   );
   return {
     remaining,
+    networkBudget,
     close: () => db.close(),
     take(client: string, now = Math.floor(Date.now() / 1000), micros = cent) {
       if (total >= 6 || (active.get(client) ?? 0) >= 2) return { reason: "busy", retry: 5 };
@@ -103,6 +131,7 @@ export function createLimits(file: string, dailyCents: number) {
       active.set(client, (active.get(client) ?? 0) + 1);
       return {
         remainingFollowups: () => current.followups,
+        limitReason: () => current.limitReason,
         settle: (amount: number) => current.settle(amount),
         charge(time = Math.floor(Date.now() / 1000)) {
           const next = reserve.immediate(client, time, micros);

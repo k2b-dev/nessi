@@ -16,7 +16,7 @@ import type {
   UserMessage,
 } from "./types.js";
 import { bindTools, isBuiltin, project, withMeter, type ToolRuntime } from "./context.js";
-import { prefixEnd, rejectLegacy, runCompaction } from "./compact.js";
+import { contextSettings, prefixEnd, runCompaction } from "./compact.js";
 import { createLoopEvents } from "./loop-events.js";
 import { createActions } from "./actions.js";
 import { createToolRunner, createToolSnapshot, planToolCalls, type ToolSnapshot } from "./tool-calls.js";
@@ -82,7 +82,7 @@ const trailingMalformedTurns = (entries: StoreEntry[]): number => {
 };
 
 export const nessi = (options: NessiOptions): NessiLoop => {
-  rejectLegacy(options);
+  const { compaction, compactionThreshold, keepRecentRatio, meter, maxToolResultChars } = contextSettings(options);
   rejectRemovedOptions(options, {
     creditStore: "Check budgets in the application, for example from loop_end.aggregate.usage.",
     disableReasoning: 'Use reasoningEffort: "none".',
@@ -95,7 +95,6 @@ export const nessi = (options: NessiOptions): NessiLoop => {
     systemPrompt,
     tools: toolSource = [],
     store,
-    compaction, compactionThreshold = 0.85, meter,
     steering,
     maxTurns = Infinity,
     temperature,
@@ -104,7 +103,6 @@ export const nessi = (options: NessiOptions): NessiLoop => {
     extraBody,
     toolArgsPreview,
     coalesce,
-    maxToolResultChars,
     maxParallelToolCalls = DEFAULT_MAX_PARALLEL_TOOL_CALLS,
     signal: externalSignal,
   } = options;
@@ -134,17 +132,23 @@ export const nessi = (options: NessiOptions): NessiLoop => {
 
   const signal = abortController.signal;
 
-  if (compactionThreshold !== false && !(compactionThreshold > 0 && compactionThreshold <= 1)) {
-    throw TypeError("compactionThreshold must be between 0 (exclusive) and 1.");
-  }
+  const cut = (entries: StoreEntry[], reason: CompactionReason) => {
+    // Leave room for the summary, tools and new turns before the next automatic trigger.
+    const ratio = reason === "automatic" && compactionThreshold !== false
+      ? Math.min(keepRecentRatio, compactionThreshold / 2)
+      : keepRecentRatio;
+    return prefixEnd(entries, loopId, ratio * (provider.contextWindow ?? 0), maxToolResultChars, reason === "overflow");
+  };
   let pending: { focus?: string } | undefined;
   let attemptedThrough: number | undefined;
   let retryOnOverflow = false;
-  let availableThrough: number | undefined;
+  let justCompacted = false;
   const runtime: ToolRuntime = {
     store, loopId, entries: [],
     requestCompact: compaction ? focus => {
-      if (pending || availableThrough === undefined || attemptedThrough === availableThrough) return false;
+      if (pending || justCompacted) return false;
+      const through = runtime.entries[cut(runtime.entries, "agent") - 1]?.seq;
+      if (through === undefined || attemptedThrough === through) return false;
       pending = { focus };
       return true;
     } : undefined,
@@ -180,7 +184,7 @@ export const nessi = (options: NessiOptions): NessiLoop => {
 
   async function* tryCompact(entries: StoreEntry[], reason: CompactionReason, estimatedTokens: number, fillRatio?: number) {
     const overflow = reason === "overflow";
-    const end = prefixEnd(entries, overflow);
+    const end = cut(entries, reason);
     if (!compaction || !end) return false;
     const through = entries[end - 1]!.seq;
     if (attemptedThrough === through && !(overflow && retryOnOverflow)) return false;
@@ -192,7 +196,7 @@ export const nessi = (options: NessiOptions): NessiLoop => {
     try {
       return yield* runCompaction(compaction, {
         agentId, loopId, provider, reason, signal, estimatedTokens, fillRatio, focus,
-      }, entries, store, log.compactions, maxToolResultChars, end);
+      }, entries, store, log.compactions, end, maxToolResultChars);
     } catch (error) {
       if (signal.aborted) throw error;
       retryOnOverflow = !overflow && error instanceof ProviderError && error.retryable && !error.retryAfterMs;
@@ -225,7 +229,6 @@ export const nessi = (options: NessiOptions): NessiLoop => {
       } else {
         const resumeCtx = { turnId: createTurnId(attemptId, eventTurnIndex, "resume"), turnIndex: eventTurnIndex };
         const entries = await store.load();
-        availableThrough = entries[prefixEnd(entries) - 1]?.seq;
         runtime.entries = entries;
         consecutiveMalformedTurns = trailingMalformedTurns(entries);
         done = yield* resumePendingToolCalls(entries, resumeCtx);
@@ -276,7 +279,7 @@ export const nessi = (options: NessiOptions): NessiLoop => {
         const estimate = () => estimateContextTokens(messages, { systemPrompt, tools: toolSnapshot.providerTools });
         let estimatedTokens = compaction || meter ? estimate() : 0;
         const fillRatio = window && window > 0 ? Math.max(lastUsage.input, estimatedTokens) / window : undefined;
-        availableThrough = compaction ? entries[prefixEnd(entries) - 1]?.seq : undefined;
+        justCompacted = false;
         const automatic = compactionThreshold !== false && fillRatio !== undefined && fillRatio >= compactionThreshold;
         if (compaction && !compactionRetried && (pending || automatic)) {
           if (yield* tryCompact(entries, pending ? "agent" : "automatic", estimatedTokens, fillRatio)) {
@@ -286,7 +289,7 @@ export const nessi = (options: NessiOptions): NessiLoop => {
             toolSnapshot = snapshot(tools);
             messages = project(entries, loopId, maxToolResultChars);
             estimatedTokens = estimate();
-            availableThrough = undefined;
+            justCompacted = true;
           }
         }
         if (meter) {

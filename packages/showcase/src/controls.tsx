@@ -18,8 +18,7 @@ import { createSignal, createResource, For, Show, onCleanup, onMount, type JSX }
 import { estimate, type Stats } from "../models";
 import type { Turn } from "./stream";
 
-export const repo = "https://github.com/k2b-dev/nessi",
-  docs = repo + "/tree/main/packages/nessi";
+export const repo = "https://github.com/k2b-dev/nessi";
 export const euro = (n: number | undefined) =>
   n === undefined
     ? "Unavailable"
@@ -189,17 +188,33 @@ export function Details(p: { turn: Turn; direct: boolean; policy: () => void }) 
     s.price ?? (legacy === undefined ? undefined : { amount: legacy, source: "estimated" as const });
   const charges =
     rates && !s.compaction && price?.source === "estimated" ? tokenCharges(rates, s) : undefined;
+  const total = s.total ?? (s.input !== undefined && s.output !== undefined ? s.input + s.output : undefined);
+  const hasBreakdown = !!(s.reasoning || s.cacheRead || s.cacheWrite || charges?.some((c) => c.tokens));
   return (
-    <>
+    <div class="response-details">
       <div class="modelhead">
         <Mark name={model.name} />
         <b>{model.name}</b>
-        <span>{p.direct ? "Direct" : "Nessi demo"}</span>
+        <Show when={s.calls}>
+          <span>{s.calls} {s.calls === 1 ? "call" : "calls"}</span>
+        </Show>
       </div>
-      <div class="receipt">
-        {price ? priceLabel(price) : "Cost"}
-        <strong>{euro(price?.amount)}</strong>
-      </div>
+      <dl class="response-metrics">
+        <div>
+          <dt>{price ? priceLabel(price) : "Cost"}</dt>
+          <dd>{euro(price?.amount)}</dd>
+        </div>
+        <Show when={total !== undefined}>
+          <div>
+            <dt>Tokens</dt>
+            <dd>{total?.toLocaleString("en-US")}</dd>
+          </div>
+        </Show>
+        <div>
+          <dt>Total time</dt>
+          <dd>{duration(s)}</dd>
+        </div>
+      </dl>
       <Show when={s.input !== undefined && s.output !== undefined}>
         <div class="tokens" aria-hidden="true">
           <i style={{ width: (100 * s.input!) / Math.max(s.input! + s.output!, 1) + "%" }} />
@@ -208,36 +223,15 @@ export function Details(p: { turn: Turn; direct: boolean; policy: () => void }) 
           <span>{s.input?.toLocaleString("en-US")} input</span>
           <span>{s.output?.toLocaleString("en-US")} output</span>
         </div>
-        <Show when={s.cacheRead !== undefined}>
-          <Row name="Input read from cache">{s.cacheRead?.toLocaleString("en-US")}</Row>
-        </Show>
-        <Show when={s.cacheWrite !== undefined}>
-          <Row name="Input written to cache">{s.cacheWrite?.toLocaleString("en-US")}</Row>
-        </Show>
-        <Show when={s.reasoning !== undefined}>
-          <Row name="Reasoning in output">{s.reasoning?.toLocaleString("en-US")}</Row>
-        </Show>
-        <Show when={charges}>
-          <div class="charges">
-            <span>Tokens</span>
-            <span>Rate / 1M</span>
-            <span>Estimate</span>
-            <For each={charges?.filter((c) => c.tokens > 0)}>
-              {(c) => (
-                <>
-                  <b>
-                    {c.tokens.toLocaleString("en-US")} {c.label.toLowerCase()}
-                  </b>
-                  <span>{euro(c.rate)}</span>
-                  <span>{euro((c.rate * c.tokens) / 1e6)}</span>
-                </>
-              )}
-            </For>
-          </div>
-        </Show>
       </Show>
-      <Show when={s.calls}>
-        <Row name="Model calls">{s.calls}</Row>
+      <Show when={s.truncated}>
+        <Row name="Finish reason">Output limit reached</Row>
+      </Show>
+      <Show when={s.firstMs !== undefined}>
+        <Row name="First text">{s.firstMs?.toLocaleString("en-US")} ms</Row>
+      </Show>
+      <Show when={speed(s)}>
+        <Row name="Generation speed">{speed(s)} tokens/s</Row>
       </Show>
       <Show when={s.compaction}>
         {(c) => (
@@ -252,37 +246,62 @@ export function Details(p: { turn: Turn; direct: boolean; policy: () => void }) 
       <Show when={s.seconds !== undefined}>
         <Row name="Audio duration">{s.seconds?.toFixed(2)} s</Row>
       </Show>
-      <Show when={price?.source !== "reported"}>
-        <small>
-          {price?.source === "mixed"
-            ? "Includes reported costs and estimates for calls without a reported price."
-            : price
-              ? "Calculated from token usage and configured rates."
-              : "No complete cost or estimate was available."}
-        </small>
+      <Show when={hasBreakdown || price?.source !== "reported"}>
+        <details>
+          <summary>
+            {hasBreakdown ? "Token & cost breakdown" : "Cost details"}
+            <ChevronRight />
+          </summary>
+          <Show when={!!s.cacheRead && !charges}>
+            <Row name="Input read from cache">{s.cacheRead?.toLocaleString("en-US")}</Row>
+          </Show>
+          <Show when={!!s.cacheWrite && !charges}>
+            <Row name="Input written to cache">{s.cacheWrite?.toLocaleString("en-US")}</Row>
+          </Show>
+          <Show when={!!s.reasoning}>
+            <Row name="Reasoning in output">{s.reasoning?.toLocaleString("en-US")}</Row>
+          </Show>
+          <Show when={charges}>
+            <div class="charges">
+              <span>Tokens</span>
+              <span>Rate / 1M</span>
+              <span>Estimate</span>
+              <For each={charges?.filter((c) => c.tokens > 0)}>
+                {(c) => (
+                  <>
+                    <b>
+                      {c.tokens.toLocaleString("en-US")} {c.label.toLowerCase()}
+                    </b>
+                    <span>{euro(c.rate)}</span>
+                    <span>{euro((c.rate * c.tokens) / 1e6)}</span>
+                  </>
+                )}
+              </For>
+            </div>
+          </Show>
+          <Show when={price?.source !== "reported"}>
+            <small>
+              {price?.source === "mixed"
+                ? "Includes reported costs and estimates for calls without a reported price."
+                : price
+                  ? "Calculated from token usage and configured rates."
+                  : "No complete cost or estimate was available."}
+            </small>
+          </Show>
+        </details>
       </Show>
-      <div class="section">
-        <h3>Performance</h3>
-        <Show when={s.firstMs !== undefined}>
-          <Row name="First text">{s.firstMs} ms</Row>
-        </Show>
-        <Row name="Total time">{duration(s)}</Row>
-        <Show when={speed(s)}>
-          <Row name="Generation speed">{speed(s)} tokens/s</Row>
-        </Show>
-        <Row name="Finish reason">{s.truncated ? "Output limit" : "Completed"}</Row>
-      </div>
-      <div class="section">
-        <h3>Data handling</h3>
+      <details>
+        <summary>
+          Data handling
+          <ChevronRight />
+        </summary>
         <Row name="Connection">{p.direct ? "Browser to endpoint" : "Via demo server"}</Row>
         <Row name="Provider retention">Unverified</Row>
-      </div>
-      <div class="end">
-        <button class="outline" onClick={p.policy}>
+        <button class="link" onClick={p.policy}>
           <ShieldCheck />
           Usage &amp; policies
         </button>
-      </div>
-    </>
+      </details>
+    </div>
   );
 }

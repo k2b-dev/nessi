@@ -1,6 +1,6 @@
 import { For, Show } from "solid-js";
 import { Layers, Workflow } from "lucide-solid";
-import type { ToolRecord } from "../models";
+import { javascriptInput, javascriptResult, type ToolRecord } from "../models";
 import type { Summary } from "./stream";
 import { euro } from "./controls";
 
@@ -13,6 +13,14 @@ function pretty(value: string) {
 }
 
 export function Trace(p: { tool: ToolRecord; toggle?: () => void }) {
+  const outcome = (() => {
+    if (p.tool.name !== "run_javascript") return;
+    try {
+      return javascriptResult.safeParse(JSON.parse(p.tool.result)).data;
+    } catch {
+      return;
+    }
+  })();
   return (
     <div class="trace">
       <details>
@@ -23,10 +31,12 @@ export function Trace(p: { tool: ToolRecord; toggle?: () => void }) {
         </summary>
         <Show when={p.tool.args !== "{}"}>
           <small>Input</small>
-          <pre>{pretty(p.tool.args)}</pre>
+          <pre>
+            {outcome ? javascriptInput.safeParse(JSON.parse(p.tool.args)).data?.code : pretty(p.tool.args)}
+          </pre>
         </Show>
         <small>Result</small>
-        <pre>{pretty(p.tool.result)}</pre>
+        <pre>{outcome ? (outcome.ok ? pretty(outcome.value) : outcome.error) : pretty(p.tool.result)}</pre>
         <Show when={p.tool.name !== "context" && !p.tool.error}>
           <small>Ref · {p.tool.ref}</small>
         </Show>

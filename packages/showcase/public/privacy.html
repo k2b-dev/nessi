@@ -37,7 +37,7 @@
     </header>
     <main>
       <h1>Privacy notice</h1>
-      <time datetime="2026-12-14">Updated 14 December 2026</time>
+      <time datetime="2026-12-19">Updated 19 December 2026</time>
       <p class="intro">
         You can try the Nessi Playground without an account. The demo sends your input through our server.
         If you connect your own provider, your browser sends requests directly to that provider.
@@ -58,7 +58,9 @@
       </p>
       <p>
         A request can include instructions, previous messages, an earlier summary, decision criteria,
-        and tool results. Compacting a chat sends earlier messages to the model for summarization.
+        and tool results. The Playground may send earlier messages to the selected summary model in a
+        separate request. Automatic and agent-requested summaries are on by default. You can turn
+        them off under <strong>Settings → Context</strong>.
         The model may repeat details from previous inputs. Use fictional examples and keep confidential
         information and other people’s personal data out of the demo.
       </p>
@@ -70,9 +72,23 @@
         Check the endpoint and its privacy terms before connecting.
       </p>
 
+      <h2>Browser tools</h2>
+      <p>
+        The agent may propose JavaScript. You can review it and choose whether to run it once
+        in an isolated browser sandbox. It has no access to the page, browser storage, files,
+        or network. The selected model receives the result, error, or approval decision.
+        For the shared demo, the reply passes through our server using a temporary request ID.
+        With your own provider, it goes directly to that provider.
+      </p>
+      <p>
+        Your browser displays generated files, charts, and text comparisons. Downloads start
+        only when you select Download. Tool inputs and results can appear in later requests,
+        summaries, and local history. Review generated files before opening them.
+      </p>
+
       <h2>Files and dictation</h2>
       <p>
-        Your browser extracts document text and resizes images locally. When you select Run, the request
+        Your browser extracts document text and resizes images locally. When you submit a prompt, the request
         includes the extracted text with document names and any attached images. The original documents
         stay on your device.
       </p>
@@ -104,8 +120,9 @@
         Our hosting infrastructure processes connection data such as your IP address, the requested
         URL, and the time of access to deliver and protect the site. The Playground application does
         not keep an access log. Hosting infrastructure may keep separate security logs.
-        Opening the Playground checks the
-        available demo quota, even if you later use a direct connection.
+        The Playground checks the available demo quota when you open or return to the page,
+        view usage, finish a demo request or reach the daily reset. These checks can also happen
+        when you use a direct connection.
       </p>
       <p>
         To limit abuse and control spending, the demo records a timestamp, a reserved or charged amount,
@@ -116,6 +133,11 @@
       </p>
 
       <h2>Providers and processing locations</h2>
+      <p>
+        The hosted demo sends Agent and Generate requests to Hetzner Inference.
+        For Decision, it sends your input, instructions, and criteria to Cortecs,
+        which routes them to a provider running the selected decision model.
+      </p>
       <p>
         Hosting services, AI gateways, and model providers process data for the functions described above.
         Processing locations and retention periods depend on the service and model route.

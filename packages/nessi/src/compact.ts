@@ -1,6 +1,7 @@
 import type {
   CompactEvent,
   CompactContext,
+  ContextOptions,
   Compaction,
   CompactionReport,
   CompactLoop,
@@ -21,9 +22,18 @@ import {
 } from "./utils.js";
 import { project } from "./context.js";
 
-export function rejectLegacy(options: object) {
-  if ("compact" in options && options.compact !== undefined)
-    throw TypeError("The compact callback was removed in Nessi 3. Use compaction instead.");
+export function contextSettings(options: { context?: ContextOptions }) {
+  for (const key of ["compact", "compaction", "compactionThreshold", "keepRecentRatio", "maxToolResultChars", "meter"]) {
+    if (Object.hasOwn(options, key) && Reflect.get(options, key) !== undefined)
+      throw TypeError(`The top-level ${key} option was removed. Use context.${key === "compact" ? "compaction" : key} instead.`);
+  }
+  const context = options.context ?? {};
+  const { keepRecentRatio = 0.2, compactionThreshold = 0.85 } = context;
+  if (!Number.isFinite(keepRecentRatio) || keepRecentRatio < 0 || keepRecentRatio > 1)
+    throw TypeError("context.keepRecentRatio must be between 0 and 1.");
+  if (compactionThreshold !== false && !(Number.isFinite(compactionThreshold) && compactionThreshold > 0 && compactionThreshold <= 1))
+    throw TypeError("context.compactionThreshold must be between 0 (exclusive) and 1 or false.");
+  return { ...context, keepRecentRatio, compactionThreshold };
 }
 
 const instructions = [
@@ -38,28 +48,65 @@ const instructions = [
 const lastRequest = (entries: StoreEntry[]) =>
   entries.findLastIndex((e) => e.kind === "message" && e.message.role === "user" && !e.steering);
 
-export function prefixEnd(entries: StoreEntry[], overflow = false) {
+// Each candidate leaves at least one completed exchange or tool batch to summarize.
+// Work backwards in whole groups. Never split the newest batch to meet the target.
+export function prefixEnd(
+  entries: StoreEntry[],
+  loopId: string,
+  budget: number,
+  limit?: number,
+  overflow = false,
+) {
   const request = lastRequest(entries);
-  const earlier =
-    request > 0 &&
-    entries.slice(0, request).some((e) => e.kind === "message" && e.message.role === "assistant")
-      ? request
-      : 0;
-  if (earlier && !overflow) return earlier;
-  const last = entries.findLastIndex((e) => e.kind === "message" && e.message.role === "assistant");
-  if (last <= request || last <= 0) return earlier;
-  let completed = false;
-  const pending = new Set<string>();
-  for (const { message, kind } of entries.slice(Math.max(0, request), last)) {
-    if (kind === "summary") continue;
-    if (message.role === "assistant") {
-      if (pending.size) return earlier;
-      for (const block of message.content) if (block.type === "tool_call") pending.add(block.id);
-    } else if (message.role === "tool_result" && pending.delete(message.callId)) {
-      completed = true;
+  const cuts: number[] = [];
+  let answered = false;
+  for (let i = 0; i <= request; i++) {
+    const entry = entries[i];
+    if (entry.kind === "summary") continue;
+    if (entry.message.role === "assistant") answered = true;
+    if (answered && entry.message.role === "user" && !entry.steering) cuts.push(i);
+  }
+
+  // Prefer user boundaries. A long task can still be compacted on its own,
+  // and overflow recovery gets the deepest safe cut in a single retry.
+  if (!cuts.length || overflow) {
+    const pending = new Set<string>();
+    let completed = false;
+    for (let i = Math.max(0, request); i < entries.length; i++) {
+      const { message, kind } = entries[i];
+      if (kind === "summary") continue;
+      if (message.role === "assistant") {
+        if (pending.size) break;
+        if (completed) cuts.push(i);
+        for (const block of message.content) if (block.type === "tool_call") pending.add(block.id);
+      } else if (message.role === "tool_result" && pending.delete(message.callId)) {
+        completed = true;
+      }
     }
   }
-  return completed && !pending.size ? last : earlier;
+
+  let end = cuts.pop() ?? 0;
+  if (!end || overflow || !budget || !cuts.length) return end;
+  // A cut inside a task also keeps its instructions, including steering.
+  const inside = entries[end].message.role === "assistant";
+  if (inside) budget -= estimateTokens(retainedInstructions(entries, request, end));
+  budget -= estimateTokens(project(entries.slice(end), loopId, limit));
+  while (cuts.length && budget > 0) {
+    const start = cuts.pop()!;
+    const group = entries.slice(start, end);
+    // Steering before the original cut was already charged above.
+    const extra = inside ? group.filter((e) => e.message.role !== "user") : group;
+    budget -= estimateTokens(project(extra, loopId, limit));
+    if (budget >= 0) end = start;
+  }
+  return end;
+}
+
+function retainedInstructions(entries: StoreEntry[], request: number, end: number) {
+  return [
+    ...(request < 0 ? (entries[0]?.retained ?? []) : []),
+    ...entries.slice(Math.max(0, request), end).map((e) => e.message).filter((m) => m.role === "user"),
+  ];
 }
 
 function transcript(message: Message) {
@@ -100,25 +147,17 @@ export async function* runCompaction(
   entries: StoreEntry[],
   store: SessionStore,
   reports: CompactionReport[],
+  end: number,
   limit?: number,
-  end = prefixEnd(entries, ctx.reason === "overflow"),
 ): AsyncGenerator<Extract<CompactEvent, { type: "compaction_start" | "compaction_end" }>, boolean> {
   const { signal, loopId, agentId, reason, focus } = ctx;
   signal.throwIfAborted();
   if (!config || !end) return false;
   const prefix = project(entries.slice(0, end), loopId, limit);
   const through = entries[end - 1]!.seq;
-  const request = lastRequest(entries);
-  const retained =
-    entries[end]?.message.role === "assistant"
-      ? [
-          ...(request < 0 ? (entries[0]?.retained ?? []) : []),
-          ...entries
-            .slice(Math.max(0, request), end)
-            .map((e) => e.message)
-            .filter((m) => m.role === "user"),
-        ]
-      : [];
+  const retained = entries[end].message.role === "assistant"
+    ? retainedInstructions(entries, lastRequest(entries), end)
+    : [];
   const report: CompactionReport = { reason, through, applied: false, requested: false };
   let summaryText: string | undefined;
   yield { type: "compaction_start", loopId, agentId, reason };
@@ -194,11 +233,10 @@ export const compact = (options: CompactOptions): CompactLoop => {
     loopId: requestedLoopId,
     store,
     provider,
-    compaction = true,
     signal: externalSignal,
   } = options;
 
-  rejectLegacy(options);
+  const { compaction = true, keepRecentRatio, maxToolResultChars } = contextSettings(options);
   const abortController = new AbortController();
   const loopId = requestedLoopId?.trim() ? requestedLoopId : createLoopId();
   const eventFields = { agentId, loopId };
@@ -250,7 +288,7 @@ export const compact = (options: CompactOptions): CompactLoop => {
         return;
       }
 
-      const estimatedTokens = estimateTokens(project(entries, loopId, options.maxToolResultChars));
+      const estimatedTokens = estimateTokens(project(entries, loopId, maxToolResultChars));
       const applied = yield* runCompaction(
         compaction,
         {
@@ -264,7 +302,8 @@ export const compact = (options: CompactOptions): CompactLoop => {
         entries,
         store,
         reports,
-        options.maxToolResultChars,
+        prefixEnd(entries, loopId, keepRecentRatio * (provider.contextWindow ?? 0), maxToolResultChars),
+        maxToolResultChars,
       );
       if (!applied) {
         yield {

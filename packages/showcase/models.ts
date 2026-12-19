@@ -5,8 +5,15 @@ import { z } from "zod";
 
 export const maxChars = 2000,
   maxSummaryChars = 4000,
-  maxOutputTokens = 1024,
-  maxPairs = 5;
+  maxOutputTokens = 4096,
+  maxHistoryBytes = 224 * 1024,
+  maxPairs = 60;
+export const demoCallsPerMinute = 10;
+export const quotaSchema = z.object({
+  remainingMicros: z.int().nonnegative(),
+  limitMicros: z.int().nonnegative(),
+});
+export type Quota = z.infer<typeof quotaSchema>;
 export const sampleRate = 16000,
   maxSeconds = 30;
 export const modes = ["agent", "generate", "decision"] as const;
@@ -42,6 +49,7 @@ export function protocol(kind: Kind) {
 export type Protocol = ReturnType<typeof protocol> | "live";
 
 export const capabilities = z.object({
+  modelWindow: z.int().positive().max(10_000_000).optional(),
   window: z.int().min(1).max(10_000_000),
   output: z.int().min(1).max(1_000_000),
   vision: z.boolean(),
@@ -68,7 +76,7 @@ export function limitsFor(model: Model) {
 }
 // Reasoning tokens may count against the output limit even for a short handoff.
 export function summaryLimit(model?: Model) {
-  return Math.min(maxOutputTokens, model ? limitsFor(model).output : maxOutputTokens);
+  return model ? Math.min(1024, limitsFor(model).output) : 1024;
 }
 export const maxDocument = 8000,
   maxPrompt = 4000;
@@ -81,14 +89,75 @@ const image = z.strictObject({
   mediaType: z.enum(["image/jpeg", "image/png", "image/webp"]),
   data: z.string().min(4).max(700000).base64(),
 });
+export const javascriptInput = z.strictObject({
+  code: z
+    .string()
+    .min(1)
+    .max(6000)
+    .regex(/^[^\u202a-\u202e\u2066-\u2069\u0000]+$/),
+});
+export const javascriptResult = z.discriminatedUnion("ok", [
+  z.strictObject({ ok: z.literal(true), value: z.string().max(4000) }),
+  z.strictObject({ ok: z.literal(false), error: z.string().max(300) }),
+]);
+export type JavascriptResult = z.infer<typeof javascriptResult>;
+export const fileInput = z.strictObject({
+  name: z
+    .string()
+    .trim()
+    .min(1)
+    .max(128)
+    .regex(/^[^/\\]+$/)
+    .refine((v) => v !== "." && v !== "..")
+    .refine((v) => !/[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/.test(v)),
+  content: z.string().max(16000),
+});
+export const chartInput = z.strictObject({
+  type: z.enum(["bar", "pie", "line"]).optional(),
+  title: z.string().min(1).max(100),
+  bars: z
+    .array(
+      z.strictObject({
+        label: z.string().min(1).max(60),
+        value: z.number().min(-1e12).max(1e12),
+      }),
+    )
+    .min(1)
+    .max(20),
+}).refine(({ type, bars }) => type !== "line" || bars.length >= 2, "A line needs at least two points.")
+  .refine(
+    ({ type, bars }) =>
+      type !== "pie" || (bars.every((b) => b.value >= 0) && bars.some((b) => b.value > 0)),
+    "Pie slices cannot be negative and must have a positive total.",
+  );
+export type Chart = z.infer<typeof chartInput>;
+export const diffInput = z.strictObject({
+  before: z.string().max(8000),
+  after: z.string().max(8000),
+});
+export const approvalMs = 90000;
+export const runTimeout = (run: Run) =>
+  45000 + (run.kind === "agent" && run.context?.javascript ? approvalMs : 0);
+
 const prompt = z.string().trim().min(1).max(maxChars);
+const catalogName = z.enum([
+  "get_time",
+  "context",
+  "calculate",
+  "sample_orders",
+  "run_javascript",
+  "create_file",
+  "plot_chart",
+  "diff_text",
+]);
+const loadResult = z.strictObject({ loaded: z.array(catalogName).max(10) });
 export const toolRecord = z
   .strictObject({
-    name: z.enum(["get_time", "context", "search_tools", "load_tools", "calculate", "sample_orders"]),
+    name: catalogName.or(z.enum(["search_tools", "load_tools"])),
     ref: z.string().regex(/^[a-zA-Z0-9_-]{1,80}$/),
     args: z
       .string()
-      .max(1200)
+      .max(100000)
       .refine((raw) => {
         try {
           const obj: unknown = JSON.parse(raw);
@@ -97,16 +166,22 @@ export const toolRecord = z
           return false;
         }
       }),
-    result: z.string().max(5000),
+    result: z.string().max(25000),
     hidden: z.boolean(),
     error: z.boolean(),
   })
   .refine((record) => {
+    // Ten 200-character queries can expand to six characters per code unit in JSON.
+    const maxArgs = record.name === "search_tools" ? 12100 : 1200;
+    if (
+      !["run_javascript", "create_file", "plot_chart", "diff_text"].includes(record.name) &&
+      record.args.length > maxArgs
+    )
+      return false;
+    if (record.name !== "run_javascript" && record.result.length > 5000) return false;
     if (record.name !== "load_tools" || record.error) return true;
     try {
-      return z
-        .strictObject({ loaded: z.array(z.enum(["calculate", "sample_orders"])).max(10) })
-        .safeParse(JSON.parse(record.result)).success;
+      return loadResult.safeParse(JSON.parse(record.result)).success;
     } catch {
       return false;
     }
@@ -114,12 +189,19 @@ export const toolRecord = z
 export type ToolRecord = z.infer<typeof toolRecord>;
 export const contextConfig = z.strictObject({
   clock: z.boolean(),
+  javascript: z.boolean().optional(),
+  files: z.boolean().optional(),
+  charts: z.boolean().optional(),
+  diffs: z.boolean().optional(),
   context: z.boolean(),
   discovery: z.boolean(),
+  calculator: z.boolean().optional(),
+  orders: z.boolean().optional(),
   meter: z.boolean(),
   automatic: z.boolean(),
   agent: z.boolean(),
   threshold: z.number().min(0.1).max(0.95),
+  keepRecentRatio: z.number().min(0).max(1).optional(),
   prompt: z.string().max(maxPrompt),
   model: z.string().min(1).max(128).optional(),
 });
@@ -145,7 +227,7 @@ export const requestFields = z.strictObject({
     .array(
       z.strictObject({
         question: prompt,
-        answer: z.string().max(8000),
+        answer: z.string().max(maxHistoryBytes),
         tools: z.array(toolRecord).max(16).optional(),
       }),
     )
@@ -186,20 +268,21 @@ export function values(criteria: string) {
 }
 export type Run = z.infer<typeof requestSchema>;
 export function demoHistory<T extends Pair>(history: T[], prompt: string) {
-  let bytes = new TextEncoder().encode(prompt).length;
+  // Bound serialized history independently of the token check, leaving room for attachments.
+  const encoder = new TextEncoder();
+  let bytes = encoder.encode(JSON.stringify(prompt)).length + 2;
   let start = history.length;
   while (start > 0 && history.length - start < maxPairs) {
-    const pair = history[start - 1];
-    bytes += new TextEncoder().encode(
-      pair.question + pair.answer + (pair.tools ? JSON.stringify(pair.tools) : ""),
-    ).length;
-    if (bytes > 12000) break;
+    const { question, answer, tools } = history[start - 1];
+    bytes += encoder.encode(JSON.stringify({ question, answer, tools })).length + 1;
+    if (bytes > maxHistoryBytes) break;
     start--;
   }
   return history.slice(start);
 }
 export type Pair = Run["history"][number];
 export type Access = Billing & {
+  javascript?: (code: string) => Promise<JavascriptResult>;
   remainingFollowups?: () => number;
   baseURL: string;
   apiKey?: string;
@@ -227,6 +310,7 @@ export const stats = z.object({
   seconds: z.number().nonnegative().optional(),
   truncated: z.boolean(),
   calls: z.int().nonnegative().optional(),
+  toolsLimited: z.boolean().optional(),
   compaction: compactStats.optional(),
 });
 export type Stats = z.infer<typeof stats>;
@@ -235,6 +319,7 @@ export type QuotaReason = (typeof quotaReasons)[number];
 export const scores = z.array(z.object({ name: z.string(), probability: z.number().min(0).max(1) })).min(1);
 export const chunkSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("text"), text: z.string() }),
+  javascriptInput.extend({ type: z.literal("javascript"), id: z.uuid() }),
   z.object({ type: z.literal("tool"), tool: toolRecord }),
   z.object({ type: z.literal("visibility"), hidden: z.array(z.string()) }),
   z.object({ type: z.literal("compacting"), active: z.boolean() }),
@@ -242,6 +327,7 @@ export const chunkSchema = z.discriminatedUnion("type", [
     type: z.literal("summary"),
     text: z.string().max(maxSummaryChars),
     count: z.int().nonnegative(),
+    summarizedRefs: z.array(z.string()).optional(),
   }),
   z.object({ type: z.literal("decision"), scores }),
   stats.extend({ type: z.literal("done") }),
@@ -251,12 +337,20 @@ export const chunkSchema = z.discriminatedUnion("type", [
   }),
 ]);
 export type Chunk = z.infer<typeof chunkSchema>;
-export function systemFor(run: Pick<Run, "kind" | "systemPrompt" | "compact">) {
-  const availability =
-    run.kind === "agent"
-      ? "Use only the tools available in this request. Search the catalog if needed. You have no web search or shell."
-      : "You have no tools enabled for this request.";
-  return (run.systemPrompt ?? defaultSystem) + (conversational(run.kind) ? "\n" + availability : "");
+export function systemFor(run: Pick<Run, "kind" | "systemPrompt" | "compact" | "context">) {
+  const system = run.systemPrompt ?? defaultSystem;
+  if (!conversational(run.kind)) return system;
+  if (run.kind !== "agent") return system + "\nYou have no tools enabled for this request.";
+  const cfg = run.context;
+  const instructions = [system, "Use only available tools. You have no web search or shell."];
+  if (cfg?.discovery)
+    instructions.push(
+      "Find missing tools with search_tools. An empty query lists the full catalog. " +
+        "Use load_tools to load the relevant matches together. Reuse tools that are already loaded.",
+    );
+  if (cfg?.javascript) instructions.push("Pass values from previous tool results into code as literals. Never retry denied code.");
+  if (cfg?.files) instructions.push("Files appear directly in chat. Do not invent download links.");
+  return instructions.join("\n");
 }
 export function estimateTokens(text: string) {
   return Math.ceil(new TextEncoder().encode(text).length / 3.5);
@@ -284,6 +378,7 @@ export function inputTokens(
     | "kind"
     | "systemPrompt"
     | "compact"
+    | "context"
     | "history"
     | "summary"
     | "prompt"

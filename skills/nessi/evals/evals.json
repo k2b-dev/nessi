@@ -40,7 +40,7 @@
     {
       "id": 7,
       "prompt": "My shell tool returns very large output. I need the full output during the current Nessi loop and in storage/UI, but later user requests should send only exit code, changed files, and a short excerpt to the model. Show the supported API and explain resume behavior.",
-      "expected_output": "A root defineTool() example using optional toHistoricalResult({ input, output, callId }). It should explain that Nessi derives and persists the historical value once, same-loop provider calls and resumes with the same loopId use the full result, later loop IDs use the historical value, storage/events/aggregates retain the full result, failures emit non-fatal tool_historical_result_error, and maxToolResultChars applies afterward.",
+      "expected_output": "A root defineTool() example using optional toHistoricalResult({ input, output, callId }). It should explain that Nessi derives and persists the historical value once, same-loop provider calls and resumes with the same loopId use the full result, later loop IDs use the historical value, storage/events/aggregates retain the full result, failures emit non-fatal tool_historical_result_error, and context.maxToolResultChars applies afterward.",
       "files": []
     },
     {
@@ -52,7 +52,7 @@
     {
       "id": 9,
       "prompt": "On Nessi 3, give an agent a clock, dynamic tool discovery and reversible context controls. Load summary instructions from the database only when needed. Report actual costs.",
-      "expected_output": "Import getTime, context and toolDiscovery from @k2b/nessi/tools and spread discovery over an authorized catalog. Use an async compaction resolver returning a prompt and optional provider. Check compaction_end.applied and read loop_end.aggregate.usage.cost once. Explain unavailable costs and why hiding a result never revokes access.",
+      "expected_output": "Import getTime, context and toolDiscovery from @k2b/nessi/tools and spread discovery over an authorized catalog. Use an async context.compaction resolver returning a prompt and optional provider. Check compaction_end.applied and read loop_end.aggregate.usage.cost once. Explain unavailable costs and why hiding a result never revokes access.",
       "files": []
     }
   ]

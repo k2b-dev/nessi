@@ -10,6 +10,39 @@ const call = (name: string, args: Record<string, unknown> = {}) => [
 ];
 const done = [{ type: "text" as const, delta: "Done" }];
 
+it("searches multiple keywords once and returns unique matches in catalog order", async () => {
+  const catalog = Array.from({ length: 22 }, (_, i) =>
+    defineTool({
+      name: `item_${i}`,
+      description: i === 1 ? "Read the clock" : "Other",
+      inputSchema: z.object({}),
+    }).server(async () => null),
+  );
+  const queries = [["ITEM_21", "clock item_20", "clock"], "  ", ["item", "clock"], "CLOCK"];
+  const provider = mockProviderMultiTurn((_, n) =>
+    queries[n] ? call("search_tools", { query: queries[n] }) : done,
+  );
+  const events = await Array.fromAsync(
+    nessi({ provider, tools: toolDiscovery(catalog), store: memoryStore(), input: "find" }),
+  );
+  const results = events.filter((e) => e.type === "tool_execution_end").map((e) => e.result);
+  const entries = catalog.map(({ def: { name, description } }) => ({ name, description }));
+  expect(results).toEqual([
+    [entries[1], entries[20], entries[21]],
+    entries.slice(0, 20),
+    entries.slice(0, 20),
+    [entries[1]],
+  ]);
+});
+
+it("bounds batch searches and keeps the empty string for browsing", () => {
+  const schema = toolDiscovery([])[0]!.def.inputSchema;
+  for (const query of ["", "a".repeat(200), Array(10).fill("a".repeat(200))])
+    expect(schema.safeParse({ query }).success).toBe(true);
+  for (const query of [[], [" "], ["a", 1], Array(11).fill("a"), ["a".repeat(201)], "a".repeat(201)])
+    expect(schema.safeParse({ query }).success).toBe(false);
+});
+
 it("discovers tools on the following request, honors revocation and isolates runs", async () => {
   jest.useFakeTimers();
   jest.setSystemTime(new Date("2025-01-02T03:04:05Z"));
@@ -109,9 +142,8 @@ it("hides, reads past truncation and restores only completed results in the curr
       provider,
       store,
       input: "inspect",
-      maxToolResultChars: 200,
+      context: { maxToolResultChars: 200, meter: { context: true } },
       tools: [context()],
-      meter: { context: true },
     }),
   );
   expect(requests[0]?.messages[2]).toMatchObject({ result: expect.stringContaining("omitted") });
@@ -141,10 +173,12 @@ it("queues agent compaction once after the tool batch, keeps the system prompt s
       tools: [context()],
       input: "please compact",
       systemPrompt: "stable",
-      meter: true,
-      compaction: (ctx) => {
-        seen.push(ctx.reason + " " + ctx.focus);
-        return summarySettings();
+      context: {
+        meter: true,
+        compaction: (ctx) => {
+          seen.push(ctx.reason + " " + ctx.focus);
+          return summarySettings();
+        },
       },
     }),
   );
@@ -256,8 +290,7 @@ it("rebinds discovery after a summary drops the load, resolving permissions only
       }),
       input: "continue",
       store,
-      compaction: summarySettings,
-      compactionThreshold: 0.0001,
+      context: { compaction: summarySettings, compactionThreshold: 0.0001 },
       tools: () => {
         resolutions++;
         return toolDiscovery([getTime()]);

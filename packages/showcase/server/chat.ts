@@ -1,5 +1,6 @@
 import {
   limitsFor,
+  runTimeout,
   summaryLimit,
   inputTokens,
   type Catalog,
@@ -15,7 +16,8 @@ import {
   type QuotaReason,
   type Access,
 } from "../models";
-import { toolTokens } from "../agent";
+import { askBrowser } from "./actions";
+import { loadedTools, toolTokens } from "../agent";
 import { chatProvider, execute } from "../execute";
 import { reservation, type createLimits } from "./limits";
 
@@ -23,7 +25,7 @@ export async function chat(
   req: Request,
   address: string,
   limits: ReturnType<typeof createLimits>,
-  { access, catalog }: { access: Access; catalog: Catalog },
+  gateway: { access: Access; decisionAccess?: Access; catalog: Catalog },
   makeProvider = chatProvider,
 ) {
   const origin = req.headers.get("origin");
@@ -37,17 +39,16 @@ export async function chat(
   )
     return new Response(null, { status: 403 });
   const pcm = audio ? await req.arrayBuffer() : undefined;
-  const parsed = requestSchema.safeParse(
-    audio
-      ? {
-          model: req.headers.get("x-model"),
-          language: req.headers.get("x-language") ?? undefined,
-          prompt: "audio",
-          kind: "file",
-          history: [],
-        }
-      : await req.json().catch(() => null),
-  );
+  const bodyInput = audio
+    ? {
+        model: req.headers.get("x-model"),
+        language: req.headers.get("x-language") ?? undefined,
+        prompt: "audio",
+        kind: "file",
+        history: [],
+      }
+    : await req.json().catch(() => null);
+  const parsed = requestSchema.safeParse(bodyInput);
   if (!parsed.success) return Response.json({ reason: "input" }, { status: 400 });
   const input = parsed.data;
   if (conversational(input.kind)) {
@@ -57,7 +58,11 @@ export async function chat(
     input.history = history;
   }
   const group = protocol(input.kind);
+  const { catalog } = gateway;
+  const access = group === "decision" && gateway.decisionAccess ? gateway.decisionAccess : gateway.access;
   const model = catalog[group].find((item) => item.id === input.model);
+  if (model && group === "chat" && !Object.hasOwn(bodyInput, "maxTokens"))
+    input.maxTokens = input.compact ? summaryLimit(model) : limitsFor(model).output;
   if (!model || !allowed(model, input, pcm)) return Response.json({ reason: "input" }, { status: 400 });
   const summary = input.context?.model ? catalog.chat.find((m) => m.id === input.context?.model) : model;
   if (!summary) return Response.json({ reason: "input" }, { status: 400 });
@@ -73,7 +78,7 @@ export async function chat(
       { status: 429, headers: { "Retry-After": String(slot.retry) } },
     );
   const controller = new AbortController();
-  const signal = AbortSignal.any([req.signal, controller.signal, AbortSignal.timeout(45000)]);
+  const signal = AbortSignal.any([req.signal, controller.signal, AbortSignal.timeout(runTimeout(input))]);
   const encoder = new TextEncoder();
   const body = new ReadableStream<Uint8Array>({
     async start(stream) {
@@ -82,24 +87,28 @@ export async function chat(
           stream.enqueue(encoder.encode(JSON.stringify(chunk) + "\n"));
       }
       let limited: QuotaReason | undefined;
+      let toolsLimited = false;
       try {
-        const upstream = group === "chat" ? makeProvider(access, input.model, model.reasoningEffort) : undefined;
+        const upstream =
+          group === "chat" ? makeProvider(access, input.model, model.reasoningEffort) : undefined;
         const provider = upstream && {
           ...upstream,
           stream(request: Parameters<typeof upstream.stream>[0]) {
             // Check after reservation so a summary or concurrent run counts too.
             if (slot.remainingFollowups() || !request.tools?.length) return upstream.stream(request);
+            toolsLimited = true;
             return upstream.stream({
               ...request,
               tools: undefined,
               systemPrompt:
                 request.systemPrompt +
-                "\nThe demo call limit has been reached. Answer with the information available. Explain if a needed tool could not run.",
+                "\nThis is the last available demo call. No tools are available. Answer using existing results. If a tool was needed, explain the limit. Do not suggest running code elsewhere.",
             });
           },
         };
         const metered = {
           ...access,
+          javascript: (code: string) => askBrowser(address, signal, send, code),
           rates: model.rates,
           modelInfo: model,
           summary:
@@ -118,6 +127,8 @@ export async function chat(
         };
         for await (const chunk of execute(input, metered, signal, pcm, provider)) {
           if (limited) break;
+          if (toolsLimited && chunk.type === "error" && chunk.reason === "empty") chunk.reason = slot.limitReason();
+          if (toolsLimited && chunk.type === "done") chunk.toolsLimited = true;
           send(chunk);
         }
         if (limited) send({ type: "error", reason: limited });
@@ -156,7 +167,7 @@ function allowed(model: Model, input: Run, pcm?: ArrayBuffer) {
     (input.kind !== "structured" || limits.json) &&
     input.maxTokens <= limits.output &&
     (input.compact ||
-      inputTokens(input) + input.maxTokens + (input.kind === "agent" ? toolTokens(input.context) : 0) <=
+      inputTokens(input) + input.maxTokens + (input.kind === "agent" ? toolTokens(loadedTools(input.context, input.history)) : 0) <=
         limits.window)
   );
 }

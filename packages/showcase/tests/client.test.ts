@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { catalog } from "./fixtures";
+import { restoreStore } from "../agent";
 const models = catalog.chat;
 import { conversation, decodeAnswer, type Turn } from "../src/stream";
 
@@ -39,9 +40,21 @@ test("translate quota, timeout, malformed JSON and premature end into visible er
 });
 
 import { estimate, protocol, requestSchema, types } from "../models";
-import { demo, options, connection } from "../src/playground";
+import { demo, options, connection, formatBalance } from "../src/playground";
 
-test("chat context keeps the last five completed pairs and excludes other runs", () => {
+test("the header uses the daily limit to choose cents or euros, even near zero", () => {
+  const balance = (remainingMicros: number, limitMicros = 20_000, locale = "de-DE") =>
+    formatBalance({ remainingMicros, limitMicros }, locale);
+  expect(balance(20_000)).toBe("2 Cent");
+  expect(balance(10_020)).toBe("1,002 Cent");
+  expect(balance(10_026, 990_000, "en-US")).toBe("1.003 Cent");
+  expect(balance(1)).toBe("<0,001 Cent");
+  expect(balance(0)).toBe("0 Cent");
+  expect(balance(20_000, 1_000_000, "en-US")).toBe("€0.02");
+  expect(balance(1_234_000, 2_000_000, "en-US")).toBe("€1.234");
+});
+
+test("chat context skips stopped, pending and non-conversational turns", () => {
   const turn: Turn = {
     request: { kind: "chat", ...demo("chat"), maxTokens: 1024, model: models[0].id },
     model: models[0],
@@ -55,13 +68,33 @@ test("chat context keeps the last five completed pairs and excludes other runs",
   turns[1].request.kind = "agent";
   turns.push(
     { ...turn, done: undefined, error: "Stopped" },
-    { ...turn, done: { ...done, truncated: true } },
+    { ...turn, done: undefined },
     { ...turn, request: { ...turn.request, kind: "plain" } },
   );
   const pairs = conversation(turns).history;
-  expect(pairs).toHaveLength(5);
-  expect(pairs[0]).toEqual({ question: "1", answer: "A" });
+  expect(pairs).toHaveLength(6);
+  expect(pairs[0]).toEqual({ question: "0", answer: "A" });
   expect(pairs.at(-1)?.question).toBe("5");
+});
+
+test("follow-ups retain the prompt and partial reply after an output limit", async () => {
+  const prompt = "Tell me a story";
+  const text = "Once upon a time ".repeat(600) + "the end";
+  for (const kind of ["agent", "chat"] as const) {
+    const request = { ...demo(kind), kind, model: models[0].id, maxTokens: 1024, prompt };
+    const turn = { request, model: models[0], text, done: { ...done, truncated: true } };
+    for (const direct of [false, true]) {
+      const { history, indices } = conversation([turn], undefined, direct, "again");
+      expect(indices).toEqual([0]);
+      expect(history).toEqual([{ question: prompt, answer: text }]);
+      expect(requestSchema.safeParse({ ...request, history }).success).toBe(true);
+      const store = await restoreStore({ ...request, prompt: "again", history });
+      expect(store.history().map((entry) => entry.message)).toMatchObject([
+        { role: "user", content: [prompt] },
+        { role: "assistant", content: [{ type: "text", text }] },
+      ]);
+    }
+  }
 });
 
 test("every demo has valid defaults", () => {
@@ -101,10 +134,27 @@ test("estimates distinguish unavailable usage from a zero charge", () => {
   expect(estimate(rates, { ...done, input: 0, output: 0 })).toBe(0);
 });
 
-import { contextUsage } from "../models";
+import { contextUsage, maxPairs } from "../models";
 import { acceptedSummary } from "../src/stream";
 import { prefs } from "../src/playground";
 import { attachmentInput, readFiles } from "../src/attachments";
+
+test("a summary inside a task excludes only the summarized tool results until history is restored", () => {
+  const turn: Turn = {
+    request: { ...demo("agent"), kind: "agent", model: models[0].id, maxTokens: 1024, prompt: "task" },
+    model: models[0],
+    tools: ["first", "last"].map((ref) => ({
+      name: "get_time", ref, args: "{}", result: ref, hidden: false, error: false,
+    })),
+    text: "answer",
+    done,
+  };
+  const summary = { text: "first result", through: 0, summarizedRefs: ["first"] };
+  expect(conversation([turn], summary).history).toEqual([
+    { question: "task", answer: "answer", tools: [turn.tools![1]] },
+  ]);
+  expect(conversation([turn]).history[0].tools).toHaveLength(2);
+});
 
 test("compaction keeps the newest full exchange and skips failed turns without changing visible history", () => {
   const turns: Turn[] = Array.from({ length: 8 }, (_, i) => ({
@@ -115,8 +165,13 @@ test("compaction keeps the newest full exchange and skips failed turns without c
   }));
   turns.push({ ...turns[0], done: undefined, error: "Stopped" });
   const demoContext = conversation(turns);
-  expect(demoContext.omitted).toBe(3);
-  expect(demoContext.history).toHaveLength(5);
+  expect(demoContext.omitted).toBe(0);
+  expect(demoContext.history).toHaveLength(8);
+  const extended = Array.from({ length: maxPairs + 1 }, () => turns[0]);
+  expect(conversation(extended).indices).toEqual(extended.slice(1).map((_, i) => i + 1));
+  const large = Array.from({ length: 10 }, () => ({ ...turns[0], text: "湖".repeat(8000) }));
+  expect(conversation(large).omitted).toBe(1);
+  expect(conversation(large, undefined, true).omitted).toBe(0);
   const all = conversation(turns, undefined, true);
   expect(all.history).toHaveLength(8);
   const summary = acceptedSummary(" Plan ", done, all.through);
@@ -138,13 +193,25 @@ test("legacy preferences keep history and budget and drop the discontinued block
     theme: "system",
     language: "browser",
     clock: true,
+    javascript: true,
+    files: true,
+    charts: true,
+    diffs: true,
     contextTools: true,
     discovery: true,
+    calculator: true,
+    orders: true,
     runtimeMeter: true,
-    automatic: false,
-    agentCompact: false,
+    automatic: true,
+    agentCompact: true,
     threshold: 0.85,
+    keepRecentRatio: 0.2,
   });
+  const legacy = prefs.parse({ local: false, budget: null, month: "", spent: 0, discovery: false });
+  expect(legacy.calculator).toBe(false);
+  expect(legacy.orders).toBe(false);
+  const optedOut = { ...saved, automatic: false, agentCompact: false };
+  expect(prefs.parse(optedOut)).toEqual(optedOut);
 });
 test("dropped documents keep their order and image restrictions apply to the entire selection", async () => {
   const text = new File(["Hello"], "note.txt", { type: "text/plain" });
@@ -261,6 +328,20 @@ test("reject malformed stream events before they reach a saved conversation", as
 });
 
 import { load } from "../src/playground";
+test("compaction markers survive reload and stay out of the model history", () => {
+  const turn = {
+    request: { ...demo("agent"), kind: "agent", model: models[0].id, maxTokens: 100 },
+    model: models[0],
+    text: "A",
+    compactions: [0, "manual"],
+    done,
+  };
+  const saved = JSON.stringify([{ id: "session", updated: 123, turns: [turn] }]);
+  const { turns } = load((k) => (k === "history" ? saved : null)).history[0];
+  expect(turns[0].compactions).toEqual([0, "manual"]);
+  expect(conversation(turns).history).toEqual([{ question: turn.request.prompt, answer: "A" }]);
+});
+
 test("a broken record cannot hide other chats or reset privacy and budgets", () => {
   const turn = {
     request: { ...demo("chat"), kind: "chat", model: models[0].id, maxTokens: 100 },

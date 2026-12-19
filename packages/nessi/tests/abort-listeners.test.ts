@@ -58,7 +58,7 @@ describe("caller abort signals", () => {
       const iterator = nessi({ provider: answer(), store: memoryStore(), systemPrompt: "test", input: "Hi", signal: caller.signal, coalesce })[Symbol.asyncIterator]();
       await iterator.return?.();
     }
-    const compaction = compact({ store: memoryStore(), provider: answer(), compaction: true, signal: caller.signal })[Symbol.asyncIterator]();
+    const compaction = compact({ store: memoryStore(), provider: answer(), context: { compaction: true }, signal: caller.signal })[Symbol.asyncIterator]();
     await compaction.return?.();
     expect(caller.active()).toBe(0);
   });
@@ -66,7 +66,7 @@ describe("caller abort signals", () => {
   it("keep no listener from finished compactions", async () => {
     const caller = countedSignal();
     for (let run = 0; run < 10; run++) {
-      for await (const _event of compact({ store: memoryStore(), provider: answer(), compaction: true, signal: caller.signal })) {
+      for await (const _event of compact({ store: memoryStore(), provider: answer(), context: { compaction: true }, signal: caller.signal })) {
         // drain
       }
     }

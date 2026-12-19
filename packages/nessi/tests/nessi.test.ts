@@ -1381,8 +1381,10 @@ describe("nessi core loop", () => {
         ]),
         systemPrompt: "test",
         store,
-        compactionThreshold: 0.0001,
-        compaction() { compactCalled = true; return summarySettings(); },
+        context: {
+          compactionThreshold: 0.0001,
+          compaction() { compactCalled = true; return summarySettings(); },
+        },
         input: "Hi",
       }),
     );
@@ -1406,10 +1408,12 @@ describe("nessi core loop", () => {
         ]),
         systemPrompt: "test",
         store: await previousExchange(),
-        compactionThreshold: 0.0001,
-        compaction: async () => {
-          await Promise.resolve();
-          throw new Error("async compact failed");
+        context: {
+          compactionThreshold: 0.0001,
+          compaction: async () => {
+            await Promise.resolve();
+            throw new Error("async compact failed");
+          },
         },
         input: "Hi",
       }),
@@ -1465,7 +1469,7 @@ describe("nessi core loop", () => {
         provider,
         systemPrompt: "test",
         store: await previousExchange(),
-        compaction: summarySettings,
+        context: { compaction: summarySettings },
         input: "Hi",
       }),
     );
@@ -1519,7 +1523,7 @@ describe("nessi core loop", () => {
         provider,
         systemPrompt: "test",
         store: await previousExchange(),
-        compaction: summarySettings,
+        context: { compaction: summarySettings },
         input: "Hi",
       }),
     );
@@ -1557,7 +1561,7 @@ describe("nessi core loop", () => {
         provider,
         systemPrompt: "test",
         store: await previousExchange(),
-        compaction: async () => { throw Error("overflow compact failed"); },
+        context: { compaction: async () => { throw Error("overflow compact failed"); } },
         input: "Hi",
       }),
     );
@@ -1998,9 +2002,11 @@ describe("nessi core loop", () => {
         provider,
         systemPrompt: "test",
         store,
-        compaction(ctx) {
-          compactCtx = { reason: ctx.reason, fillRatio: ctx.fillRatio };
-          return summarySettings();
+        context: {
+          compaction(ctx) {
+            compactCtx = { reason: ctx.reason, fillRatio: ctx.fillRatio };
+            return summarySettings();
+          },
         },
         input: "A ".repeat(100),
       }),
@@ -2032,9 +2038,11 @@ describe("nessi core loop", () => {
         provider,
         systemPrompt: "test",
         store: await previousExchange(),
-        compaction(ctx) {
-          compactCtx = { reason: ctx.reason, fillRatio: ctx.fillRatio };
-          return summarySettings(); // no compaction needed
+        context: {
+          compaction(ctx) {
+            compactCtx = { reason: ctx.reason, fillRatio: ctx.fillRatio };
+            return summarySettings(); // no compaction needed
+          },
         },
         input: "Hi",
       }),
@@ -2073,10 +2081,12 @@ describe("nessi core loop", () => {
       ),
       systemPrompt: "test",
       store,
-      maxToolResultChars: 80,
-      compaction(ctx) {
-        compactCtx = { reason: ctx.reason, fillRatio: ctx.fillRatio };
-        return summarySettings();
+      context: {
+        maxToolResultChars: 80,
+        compaction(ctx) {
+          compactCtx = { reason: ctx.reason, fillRatio: ctx.fillRatio };
+          return summarySettings();
+        },
       },
       input: "Continue",
     }));
@@ -2111,9 +2121,11 @@ describe("nessi core loop", () => {
       systemPrompt: "test",
       store: await previousExchange(),
       tools: [tool],
-      compaction(ctx) {
-        compactCalls.push({ reason: ctx.reason, fillRatio: ctx.fillRatio });
-        return summarySettings();
+      context: {
+        compaction(ctx) {
+          compactCalls.push({ reason: ctx.reason, fillRatio: ctx.fillRatio });
+          return summarySettings();
+        },
       },
       input: "Run it",
     }));
@@ -2178,7 +2190,7 @@ describe("nessi core loop", () => {
         provider,
         systemPrompt: "test",
         store: await previousExchange(),
-        compaction(ctx) { retryFillRatio = ctx.fillRatio; return summarySettings(); },
+        context: { compaction(ctx) { retryFillRatio = ctx.fillRatio; return summarySettings(); } },
         input: "Hi",
       }),
     );
@@ -2383,7 +2395,7 @@ describe("nessi core loop", () => {
       provider: mockProvider([{ type: "text", delta: "ok" }], { onRequest: (value) => { request = value; } }),
       systemPrompt: "test",
       store,
-      maxToolResultChars: 40,
+      context: { maxToolResultChars: 40 },
       input: "continue",
     }));
 

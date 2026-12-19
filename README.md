@@ -4,39 +4,48 @@
 
 # Nessi
 
-Nessi is a minimal TypeScript library for calling models and building agents.
-It includes a streaming agent loop, typed tools, approval requests and a
-session store you can back with your own database.
+Nessi is a small, framework-agnostic TypeScript library for calling models and
+building agents. Stream text and tool calls, extract typed data from a
+document, or pause an agent for approval. [Zod](https://zod.dev/) is the
+only runtime dependency.
 
-[API guide](packages/nessi/README.md) · [Examples](packages/nessi/README.md#quick-start) · One runtime dependency ([Zod](https://zod.dev/))
+[Try the playground](https://nessi.k2b.dev/) · [API guide](packages/nessi/README.md)
 
 ```sh
 bun add @k2b/nessi
 ```
 
-The workspace examples use the 3.0 API. Check the [2.x migration notes](packages/nessi/README.md#upgrading-from-2x) and the [migration guide for durable agents](packages/nessi/MIGRATION-3.md) before upgrading.
+## Feature overview
 
-## Pick an API
-
-| Task | API |
+| Feature | How it works |
 | --- | --- |
-| Generate text or stream a chat | [`complete()` or `provider.stream()`](packages/nessi/README.md#provider-only-usage) |
-| Extract structured data | [`nessi.structured()` and a Zod schema](packages/nessi/README.md#structured-output) |
-| Let an agent call your code | [`nessi()` and `defineTool()`](packages/nessi/README.md#quick-start) |
-| Manage context and discover tools | [Optional built-ins](packages/nessi/README.md#built-in-tools) from `@k2b/nessi/tools` |
-| Route a ticket or score an input | [`systemOneDecision()`](packages/nessi/README.md#decision-models) |
-| Transcribe a recording | [`openAICompatibleTranscription()`](packages/nessi/README.md#audio-transcription) |
-| Show a transcript as someone speaks | [`vllmRealtimeTranscription()`](packages/nessi/README.md#live-transcription) |
+| [Text and chat](packages/nessi/README.md#provider-only-usage) | Get a complete reply with `complete()` or read it as it arrives with `provider.stream()`. |
+| [Structured output](packages/nessi/README.md#structured-output) | Give `nessi.structured()` a Zod schema and get a typed result. |
+| [Tools and approvals](packages/nessi/README.md#recovery-and-approvals) | Define a tool with `defineTool()`. Decide which actions need a person’s approval. |
+| [Context management](packages/nessi/README.md#compaction) | Summarize older messages or let the agent [hide and reread tool results](packages/nessi/README.md#built-in-tools). |
+| [Usage and cost](packages/nessi/README.md#usage-and-reported-costs) | Track tokens and reported costs across a run, including summaries. Your app sets and enforces the budget. |
+| [Decisions](packages/nessi/README.md#decision-models) | Route a ticket, answer a yes/no question, or score an input with a System One model. |
+| [Transcription](packages/nessi/README.md#audio-transcription) | Transcribe an audio file or [stream live audio](packages/nessi/README.md#live-transcription) to a vLLM server. |
 
-## Give an agent a tool
+## Agent loop with a typed tool
 
-Give the agent a clock set to Tokyo time. Use an
-[OpenAI-compatible model](packages/nessi/README.md#chat-gateways) with tool support.
+Suppose a customer asks whether their order has shipped. Give the agent a
+tool that can look up the order by ID. Here’s a version you can run with
+one hardcoded order.
 
 ```ts
-import { memoryStore, nessi } from "@k2b/nessi";
+import { defineTool, memoryStore, nessi } from "@k2b/nessi";
 import { openAICompatible } from "@k2b/nessi/ai";
-import { getTime } from "@k2b/nessi/tools";
+import { z } from "zod";
+
+const lookupOrder = defineTool({
+  name: "lookup_order",
+  description: "Look up the shipping status of an order.",
+  inputSchema: z.object({ orderId: z.string() }),
+}).server(async ({ orderId }) => {
+  if (orderId === "A17") return { status: "shipped", carrier: "DHL" };
+  return { status: "unknown" };
+});
 
 const loop = nessi({
   provider: openAICompatible({
@@ -46,8 +55,9 @@ const loop = nessi({
     model: process.env.MODEL!,
   }),
   store: memoryStore(),
-  tools: [getTime({ timeZone: "Asia/Tokyo" })],
-  input: "Is it past noon in Tokyo?",
+  tools: [lookupOrder],
+  maxTurns: 3,
+  input: "Has order A17 shipped yet?",
 });
 
 for await (const event of loop) {
@@ -58,23 +68,27 @@ for await (const event of loop) {
 }
 ```
 
-## When a run spans multiple requests
+To try it, run `bun add zod` for the schema import and set `BASE_URL`,
+`API_KEY`, and `MODEL` for an [OpenAI-compatible endpoint](packages/nessi/README.md#chat-gateways)
+with tool support. For a different chat protocol, implement the
+[`Provider` interface](packages/nessi/src/ai/types.ts).
 
-An agent can look up an order now and wait for a person to approve a refund.
-The worker that receives the approval might be different from the one that
-requested it.
+## Tool approvals and recovery
 
-- **Session history.** Replace `memoryStore()` with a `SessionStore` that
-  implements `load` and `append`. Nessi stores messages, tool calls and results.
-- **Approval and recovery.** Your app verifies the decision and resumes the
-  loop from the store. If an unsafe server tool may already have run, Nessi reports
-  `not_returned` instead of repeating it. See [how to record when a tool starts](packages/nessi/README.md#recovery-and-approvals).
-- **Usage.** Each `loop_end` includes timing and any token counts the
-  provider returned for that run. Your app applies prices and budgets.
+Looking up an order is safe to repeat. Issuing a refund twice is expensive.
 
-For longer sessions you can [compact the history](packages/nessi/README.md#compaction),
-[steer a running agent](packages/nessi/README.md#steering) or
-[change the available tools between turns](packages/nessi/README.md#dynamic-tools).
+Set `needsApproval: true` on the refund tool. Nessi pauses and emits a
+`tool_action_request`. Your app shows the amount to a person who can approve
+the refund and sends the decision back to the loop.
+
+If approval might arrive tomorrow, replace `memoryStore()` with a
+[`SessionStore`](packages/nessi/README.md#store-contract-for-context-management)
+backed by your database. Implement `markToolStarted()` so a new worker can
+tell whether the tool was still waiting for approval when the first worker
+stopped. If the refund might already have gone through, Nessi reports
+`not_returned` by default. Check the payment provider before retrying.
+
+[Approval and recovery guide](packages/nessi/README.md#recovery-and-approvals)
 
 ## Development
 
@@ -92,7 +106,17 @@ Install the [Nessi skill](skills/nessi/SKILL.md) with
 
 ## Upgrading
 
+Nessi 4 groups [context options](packages/nessi/README.md#upgrading-from-30)
+under `context`. Move the top-level options there when upgrading from 3.0.
+
+For 2.x, read the [3.0 changes](packages/nessi/README.md#upgrading-from-2x)
+and the [migration guide for durable agents](packages/nessi/MIGRATION-3.md).
+
 Replace `@valentinkolb/nessi` with `@k2b/nessi` in dependencies and imports.
 Read the [1.3.x migration notes](packages/nessi/README.md#upgrading-from-13x)
 before resuming existing sessions. The last version of the retired
 `nessi-ui` client is tagged `nessi-v0.19.0`.
+
+## Why the name?
+
+Nessi is a minimal agent harness. If you spot a monster in the loop, please open an issue.
