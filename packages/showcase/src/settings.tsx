@@ -286,6 +286,7 @@ export function Prompts(p: {
 
 export function ContextSettings(p: {
   prefs: Settings;
+  windowTokens: number;
   update: (changes: Partial<Settings>) => void;
   models: { id: string; name: string }[];
   selected: string;
@@ -337,6 +338,29 @@ export function ContextSettings(p: {
           </>
         )}
       </For>
+      <label class="threshold">
+        Keep recent
+        <input
+          type="range"
+          min="0"
+          max="100"
+          step="5"
+          aria-label="Keep recent context"
+          aria-describedby="recent-budget"
+          aria-valuetext={Math.round(p.prefs.keepRecentRatio * 100) + "%"}
+          value={Math.round(p.prefs.keepRecentRatio * 100)}
+          onInput={(e) => p.update({ keepRecentRatio: e.currentTarget.valueAsNumber / 100 })}
+        />
+        <b>{Math.round(p.prefs.keepRecentRatio * 100)}%</b>
+      </label>
+      <small id="recent-budget">
+        {p.prefs.keepRecentRatio
+          ? `Keep about ${Math.floor(p.windowTokens * p.prefs.keepRecentRatio).toLocaleString("en-US")} tokens of recent conversation in full. Summarize older exchanges.`
+          : "Summarize as much as possible while keeping the current request and the latest tool step."}
+        <Show when={p.prefs.automatic && p.prefs.keepRecentRatio > p.prefs.threshold / 2}>
+          {" "}Automatic summaries target {Number((p.prefs.threshold * 50).toFixed(1))}% to leave room for new messages.
+        </Show>
+      </small>
       <div class="setting-row language-row summary-model">
         <div>
           <b>Summary model</b>

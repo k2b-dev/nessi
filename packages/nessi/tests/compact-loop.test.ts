@@ -9,6 +9,109 @@ async function session() {
 }
 const provider = summarySettings().provider;
 
+it("rejects removed top-level options on both APIs and validates percentage ranges", () => {
+  const options = { store: memoryStore(), provider };
+  for (const api of [nessi, compact]) {
+    for (const key of ["compaction", "compactionThreshold", "maxToolResultChars", "meter", "keepRecentRatio"]) {
+      expect(() => api({ ...options, [key]: false })).toThrow("context." + key);
+    }
+    for (const keepRecentRatio of [-0.01, 1.01, NaN, Infinity])
+      expect(() => api({ ...options, context: { keepRecentRatio } })).toThrow("context.keepRecentRatio");
+  }
+  for (const compactionThreshold of [0, -1, 1.01, NaN])
+    expect(() => nessi({ ...options, context: { compactionThreshold } })).toThrow("context.compactionThreshold");
+});
+
+async function fourExchanges() {
+  const store = memoryStore();
+  for (const key of ["one", "two", "three", "four"]) {
+    await store.append({ role: "user", content: [key] });
+    await store.append({ role: "assistant", content: [{ type: "text", text: "x".repeat(500) }] });
+  }
+  return store;
+}
+
+it.each([
+  { window: 2000, ratio: undefined, through: 4 },
+  { window: 2000, ratio: 0, through: 6 },
+  { window: 2000, ratio: 1, through: 2 },
+  { window: 4000, ratio: 0.1, through: 4 },
+  { window: undefined, ratio: 0.2, through: 6 },
+])("retains whole exchanges against the main model window %j", async ({ window, ratio, through }) => {
+  const store = await fourExchanges();
+  const events = await Array.fromAsync(compact({
+    store,
+    provider: { ...provider, contextWindow: window },
+    context: { keepRecentRatio: ratio, compaction: summarySettings },
+  }));
+  expect(events.at(-1)).toMatchObject({ result: { applied: true } });
+  expect((await store.load())[0]).toMatchObject({ kind: "summary", seq: through });
+  expect(store.history().filter((e) => e.kind === "message")).toHaveLength(8);
+});
+
+it("retains recent exchanges on an automatic cut and counts the active request against the budget", async () => {
+  const store = await fourExchanges();
+  const events = await Array.fromAsync(nessi({
+    store,
+    input: "continue ".repeat(60),
+    provider: { ...provider, contextWindow: 2000 },
+    context: { compactionThreshold: 0.3, compaction: summarySettings },
+  }));
+  expect(events.find((e) => e.type === "compaction_end")).toMatchObject({
+    reason: "automatic", applied: true, through: 6,
+  });
+  expect((await store.load())[1].message).toMatchObject({ role: "user", content: ["four"] });
+});
+
+it("leaves headroom for new turns even when retention exceeds the automatic trigger", async () => {
+  const store = await fourExchanges();
+  const main = { ...provider, contextWindow: 2000 };
+  const events = await Array.fromAsync(nessi({
+    store, input: "continue", provider: main,
+    context: { compactionThreshold: 0.1, keepRecentRatio: 1, compaction: summarySettings },
+  }));
+  expect(events.find((e) => e.type === "compaction_end")).toMatchObject({
+    reason: "automatic", applied: true, through: 8,
+  });
+});
+
+it("keeps more than 20,000 recent tokens on a large window and can advance an existing summary", async () => {
+  const store = await previousExchange();
+  await store.append({ role: "user", content: ["Middle"] });
+  await store.append({ role: "assistant", content: [{ type: "text", text: "m".repeat(90000) }] });
+  await store.append({ role: "user", content: ["Latest"] });
+  const main = { ...provider, contextWindow: 200_000 };
+  await Array.fromAsync(compact({ store, provider: main }));
+  expect((await store.load()).map((e) => e.seq)).toEqual([2, 3, 4, 5]);
+  await Array.fromAsync(compact({ store, provider: main, context: { keepRecentRatio: 0 } }));
+  expect((await store.load()).map((e) => e.seq)).toEqual([4, 5]);
+  expect(store.history().filter((e) => e.kind === "message")).toHaveLength(5);
+});
+
+it("keeps recent complete parallel tool batches and budgets projected tool results", async () => {
+  const store = memoryStore();
+  await store.append({ role: "user", content: ["task"] });
+  for (const batch of ["a", "b", "c"]) {
+    const calls = ["1", "2"].map((id) => ({
+      type: "tool_call" as const, id: batch + id, name: "read", args: {},
+    }));
+    await store.append({ role: "assistant", content: calls });
+    for (const call of calls)
+      await store.append({ role: "tool_result", name: "read", callId: call.id, result: batch.repeat(8000) });
+    if (batch === "a") await store.append({ role: "user", content: ["constraint"] }, { steering: true });
+  }
+  await Array.fromAsync(compact({
+    store, provider: { ...provider, contextWindow: 4000 },
+    context: { maxToolResultChars: 100, compaction: summarySettings },
+  }));
+  const active = await store.load();
+  expect(active[0]).toMatchObject({ kind: "summary", seq: 5, retained: [
+    { role: "user", content: ["task"] }, { role: "user", content: ["constraint"] },
+  ] });
+  expect(active.flatMap(({ message }) => message.role === "tool_result" ? [message.callId] : []))
+    .toEqual(["b1", "b2", "c1", "c2"]);
+});
+
 it("skips missing or unsafe boundaries without resolving settings", async () => {
   const store = memoryStore();
   await store.append({ role: "user", content: ["x"] });
@@ -22,8 +125,10 @@ it("skips missing or unsafe boundaries without resolving settings", async () => 
       provider,
       store,
       loopId: "manual",
-      compaction: () => {
-        throw Error("not expected");
+      context: {
+        compaction: () => {
+          throw Error("not expected");
+        },
       },
     }),
   );
@@ -101,9 +206,11 @@ it.each([true, false])("closes failed resolution with an issue (async=%s)", asyn
     compact({
       store: await session(),
       provider,
-      compaction: () => {
-        if (delayed) return Promise.reject(Error("boom"));
-        throw Error("boom");
+      context: {
+        compaction: () => {
+          if (delayed) return Promise.reject(Error("boom"));
+          throw Error("boom");
+        },
       },
     }),
   );
@@ -123,9 +230,11 @@ it("does no work when abandoned on start or already aborted", async () => {
   const loop = compact({
     provider,
     store,
-    compaction: () => {
-      calls++;
-      return {};
+    context: {
+      compaction: () => {
+        calls++;
+        return {};
+      },
     },
   });
   for await (const event of loop) if (event.type === "compaction_start") break;
@@ -164,13 +273,15 @@ it("accounts summary attempts once alongside the response, even on failure and m
       ]),
       store: await previousExchange(),
       input: "go",
-      compactionThreshold: 0.0001,
-      compaction: async () => ({
-        provider: mockProvider([
-          { type: "usage", usage: { input: 2, output: 1, total: 3 } },
-          { type: "usage", usage, finishReason: "max_tokens" },
-        ]),
-      }),
+      context: {
+        compactionThreshold: 0.0001,
+        compaction: async () => ({
+          provider: mockProvider([
+            { type: "usage", usage: { input: 2, output: 1, total: 3 } },
+            { type: "usage", usage, finishReason: "max_tokens" },
+          ]),
+        }),
+      },
     }),
   );
   const end = events.at(-1);
@@ -229,7 +340,23 @@ it("recovers a single-task overflow between complete tool batches, preserving st
   const events = await Array.fromAsync(
     nessi({
       store,
-      compactionThreshold: false,
+      context: {
+        compactionThreshold: false,
+        compaction: () => ({
+          provider: mockProvider(
+            [
+              { type: "text", delta: "Two completed fetches." },
+              { type: "usage", usage: { input: 100, output: 4, total: 104 }, finishReason: "stop" },
+            ],
+            {
+              contextWindow: 1200,
+              onRequest: (r) => {
+                transcript = JSON.stringify(r.messages);
+              },
+            },
+          ),
+        }),
+      },
       provider: {
         ...provider,
         async *stream(request) {
@@ -242,20 +369,6 @@ it("recovers a single-task overflow between complete tool batches, preserving st
           else yield* provider.stream(request);
         },
       },
-      compaction: () => ({
-        provider: mockProvider(
-          [
-            { type: "text", delta: "Two completed fetches." },
-            { type: "usage", usage: { input: 100, output: 4, total: 104 }, finishReason: "stop" },
-          ],
-          {
-            contextWindow: 1200,
-            onRequest: (r) => {
-              transcript = JSON.stringify(r.messages);
-            },
-          },
-        ),
-      }),
     }),
   );
   expect(events.at(-1)).toMatchObject({ reason: "stop" });
@@ -279,9 +392,11 @@ it("a failed settings lookup cannot erase the cost of a paid response", async ()
     nessi({
       store: await previousExchange(),
       input: "next",
-      compactionThreshold: 0.0001,
-      compaction: () => {
-        throw Error("settings unavailable");
+      context: {
+        compactionThreshold: 0.0001,
+        compaction: () => {
+          throw Error("settings unavailable");
+        },
       },
       provider: mockProvider([
         { type: "text", delta: "OK" },
@@ -321,8 +436,7 @@ it("uses the deepest complete batch on overflow and retains only current task in
   const events = await Array.fromAsync(
     nessi({
       store,
-      compaction: summarySettings,
-      compactionThreshold: false,
+      context: { compaction: summarySettings, compactionThreshold: false },
       provider: {
         ...provider,
         async *stream(request) {
@@ -356,15 +470,17 @@ it.each([false, true])(
     const events = await Array.fromAsync(
       nessi({
         store,
-        compactionThreshold: 0.0001,
-        compaction: () =>
-          ++attempts === 1
-            ? {
-                provider: mockProvider([
-                  { type: "issue", issue: { kind: "provider_error", message: "unavailable", retryable } },
-                ]),
-              }
-            : summarySettings(),
+        context: {
+          compactionThreshold: 0.0001,
+          compaction: () =>
+            ++attempts === 1
+              ? {
+                  provider: mockProvider([
+                    { type: "issue", issue: { kind: "provider_error", message: "unavailable", retryable } },
+                  ]),
+                }
+              : summarySettings(),
+        },
         provider: {
           ...provider,
           async *stream(request) {
@@ -396,8 +512,7 @@ it("keeps the chat reasoning setting separate from the default summary budget", 
       store: await session(),
       reasoningEffort: "high",
       maxOutputTokens: 3000,
-      compaction: true,
-      compactionThreshold: 0.0001,
+      context: { compaction: true, compactionThreshold: 0.0001 },
       provider: {
         ...provider,
         async *stream(request) {

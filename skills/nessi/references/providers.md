@@ -5,7 +5,7 @@ OpenAI Chat Completions. Explicit `compat` options cover the differences between
 endpoints. It returns a `Provider`:
 
 ```ts
-const provider = openAICompatible({ name, model, baseURL, apiKey, compat });
+const provider = openAICompatible({ name: "gateway", model, baseURL, apiKey, compat });
 await complete(provider, request);
 for await (const event of provider.stream(request)) {}
 ```
@@ -230,7 +230,8 @@ Other Chat Completions endpoints work the same way, for example Ollama's
 
 The other options:
 
-- `contextWindow` when the app wants overflow heuristics.
+- `contextWindow` for context estimates and automatic compaction. Set it
+  to the endpoint's actual limit. The adapter assumes 128,000 tokens.
 - `headers` for extra request headers.
 - `timeouts` as below.
 

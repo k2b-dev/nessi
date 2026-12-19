@@ -284,7 +284,10 @@ describe("nessi loop lifecycle", () => {
       store: await previousExchange(),
       systemPrompt: "sys",
       input: "go",
-      compactionThreshold: 0.0001, compaction: () => Promise.reject(new Error("summary model down")),
+      context: {
+        compactionThreshold: 0.0001,
+        compaction: () => Promise.reject(new Error("summary model down")),
+      },
     }));
 
     expect(events).toContainEqual(expect.objectContaining({
@@ -306,10 +309,12 @@ describe("nessi loop lifecycle", () => {
       input: "go",
       reasoningEffort: "low",
       extraBody: { top_k: 3 },
-      compactionThreshold: 0.0001,
-      compaction: () => ({ provider: mockProvider([{ type: "text", delta: "summary" }], {
-        onRequest(request) { seen = { reasoningEffort: request.reasoningEffort, extraBody: request.extraBody }; },
-      }) }),
+      context: {
+        compactionThreshold: 0.0001,
+        compaction: () => ({ provider: mockProvider([{ type: "text", delta: "summary" }], {
+          onRequest(request) { seen = { reasoningEffort: request.reasoningEffort, extraBody: request.extraBody }; },
+        }) }),
+      },
     }));
     expect(seen).toEqual({ reasoningEffort: undefined, extraBody: undefined });
   });
@@ -365,7 +370,7 @@ describe("nessi loop lifecycle", () => {
       store,
       systemPrompt: "sys",
       input: "go",
-      compaction: summarySettings,
+      context: { compaction: summarySettings },
     }));
 
     const turnEvents = events.filter((event) => event.type === "turn_start" || event.type === "turn_end");
@@ -398,7 +403,7 @@ describe("nessi loop lifecycle", () => {
     const events = await collect(nessi({
       provider, store, systemPrompt: "sys", input: "go", toolArgsPreview: true,
       coalesce: coalesce ? { maxChars: 1000 } : undefined,
-      compaction: summarySettings,
+      context: { compaction: summarySettings },
     }));
 
     expect(requested).toEqual([true, true]);
@@ -609,7 +614,7 @@ describe("nessi loop lifecycle", () => {
 it("reports synchronous routine compaction failures and continues with the original history", async () => {
   const events = await collect(nessi({
     provider: mockProvider([{ type: "text", delta: "ok" }]), store: await previousExchange(), input: "go", systemPrompt: "",
-    compactionThreshold: 0.0001, compaction: () => { throw new Error("sync failure"); },
+    context: { compactionThreshold: 0.0001, compaction: () => { throw new Error("sync failure"); } },
   }));
   expect(events.find(event => event.type === "issue")).toMatchObject({ issue: { message: "Compaction failed: sync failure" } });
   expect(events.at(-1)).toMatchObject({ reason: "stop" });

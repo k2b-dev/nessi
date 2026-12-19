@@ -11,14 +11,22 @@ import {
   maxSummaryChars,
   type Mode,
   type Kind,
+  type Quota,
 } from "../models";
 import type { Session } from "./stream";
 
-export const descriptions: Record<Mode, string> = {
-  generate: "Generate text or validate structured output against a schema.",
-  decision: "Choose between options, check a condition or score an input.",
-  agent: "Chat with a model, dictate a message or try a tool call.",
-};
+export function formatBalance({ remainingMicros, limitMicros }: Quota, locale?: string) {
+  const cents = limitMicros < 1_000_000;
+  const amount = remainingMicros / (cents ? 10_000 : 1_000_000);
+  const tiny = amount > 0 && amount < 0.001;
+  const value = (tiny ? 0.001 : amount).toLocaleString(locale, {
+    style: cents ? "decimal" : "currency",
+    currency: "EUR",
+    maximumFractionDigits: 3,
+  });
+  return (tiny ? "<" : "") + value + (cents ? " Cent" : "");
+}
+
 export const labels: Record<Kind, string> = {
   chat: "Chat",
   plain: "Text",
@@ -71,7 +79,7 @@ export function demo(kind: Kind) {
         criteria: "Low, Medium, High",
       };
     case "agent":
-      fields.prompt = "Use the clock tool to tell me the current time in UTC.";
+      fields.prompt = "Get the current time, then use JavaScript to calculate how much of today has passed and how many seconds remain until midnight UTC. Show the result in a chart and save it as a downloadable day-progress.json file.";
       break;
   }
   return fields;
@@ -97,7 +105,12 @@ const stored = z.object({
   updated: z.number(),
   connection: z.string().optional(),
   summary: z
-    .object({ text: z.string().max(maxSummaryChars), through: z.int().nonnegative(), info: compactStats.optional() })
+    .object({
+      text: z.string().max(maxSummaryChars),
+      through: z.int().nonnegative(),
+      summarizedRefs: z.array(z.string()).optional(),
+      info: compactStats.optional(),
+    })
     .optional(),
   turns: z
     .array(
@@ -115,6 +128,7 @@ const stored = z.object({
         text: z.string(),
         tool: z.string().optional(),
         tools: z.array(toolRecord).optional(),
+        compactions: z.array(z.union([z.int().nonnegative(), z.literal("manual")])).optional(),
         error: z.string().optional(),
         done: stats.optional(),
         scores: scores.optional(),
@@ -149,18 +163,29 @@ export function transcriptionLanguage(preference: (typeof dictationLanguages)[nu
 export const prefs = z.object({
   language: z.enum(dictationLanguages).default("browser"),
   clock: z.boolean().default(true),
+  javascript: z.boolean().default(true),
+  files: z.boolean().default(true),
+  charts: z.boolean().default(true),
+  diffs: z.boolean().default(true),
   contextTools: z.boolean().default(true),
   discovery: z.boolean().default(true),
+  calculator: z.boolean().optional(),
+  orders: z.boolean().optional(),
   runtimeMeter: z.boolean().default(true),
-  automatic: z.boolean().default(false),
-  agentCompact: z.boolean().default(false),
+  automatic: z.boolean().default(true),
+  agentCompact: z.boolean().default(true),
   threshold: z.number().min(0.1).max(0.95).default(0.85),
+  keepRecentRatio: z.number().min(0).max(1).default(0.2),
   local: z.boolean(),
   theme: z.enum(["system", "light", "dark"]).default("system"),
   budget: z.number().positive().nullable(),
   month: z.string(),
   spent: z.number().nonnegative(),
-});
+}).transform((p) => ({
+  ...p,
+  calculator: p.calculator ?? p.discovery,
+  orders: p.orders ?? p.discovery,
+}));
 export function load(read = (key: string) => localStorage.getItem("nessi." + key)) {
   const unavailable = new Set<string>();
   let skipped = false;

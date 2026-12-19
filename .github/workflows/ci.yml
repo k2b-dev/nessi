@@ -25,4 +25,5 @@ jobs:
             -e API_KEY=fixture -e BASE_URL=https://example.invalid/v1 \
             -e CHAT_MODELS=fixture playground:test)
           trap 'docker stop "$container" >/dev/null' EXIT
-          curl --retry 5 --retry-all-errors -fsS http://127.0.0.1:3988/api/quota | grep -q '"remaining"'
+          curl --retry 5 --retry-all-errors -fsS http://127.0.0.1:3988/api/quota |
+            jq -e '.remainingMicros == 20000 and .limitMicros == 20000'

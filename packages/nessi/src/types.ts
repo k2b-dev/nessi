@@ -242,6 +242,19 @@ export type ToolContext = {
 // 4. nessi()
 // ----------------------------------------------------------------------------
 
+export type ContextOptions = {
+  /** Off by default in nessi(). Standalone compact() enables it by default. */
+  compaction?: Compaction;
+  /** Start automatic compaction at this fraction of the window (default 0.85), or false to disable it. */
+  compactionThreshold?: number | false;
+  /** Target share of the main window (0–1, default 0.2). Automatic cuts target at most half the trigger. */
+  keepRecentRatio?: number;
+  /** Send an ephemeral runtime snapshot to the model. */
+  meter?: boolean | Partial<Record<"context" | "usage" | "cost" | "elapsed" | "turns", boolean>>;
+  /** Max chars for tool results in the context sent to the provider. Longer results are truncated. */
+  maxToolResultChars?: number;
+};
+
 export type NessiOptions = {
   agentId?: string;
   /** Correlates every outbound event emitted by one logical nessi() loop. Generated when omitted. */
@@ -260,12 +273,7 @@ export type NessiOptions = {
   /** Static tools or a resolver evaluated once before every provider turn. */
   tools?: Tool[] | ToolResolver;
   store: SessionStore;
-  /** Off by default. Resolve summary settings only when there is a safe prefix to summarize. */
-  compaction?: Compaction;
-  /** Fraction of the window reserved for input before automatic compaction. Default 0.85. */
-  compactionThreshold?: number | false;
-  /** Send an ephemeral runtime snapshot to the model. */
-  meter?: boolean | Partial<Record<"context" | "usage" | "cost" | "elapsed" | "turns", boolean>>;
+  context?: ContextOptions;
   /** Supplies pending steering messages at safe loop boundaries. */
   steering?: SteeringFn;
   /** Provider turns per user prompt. Applying steering starts a fresh prompt budget. */
@@ -279,8 +287,6 @@ export type NessiOptions = {
   /** Emit display-only tool_args_delta previews; never stored or executed. Off by default. */
   toolArgsPreview?: boolean;
   coalesce?: CoalesceOptions;
-  /** Max chars for tool results in the context sent to the provider. Longer results are truncated. */
-  maxToolResultChars?: number;
   /**
    * How many parallel tool calls run at the same time. Default 4: in sampled Cloud chats, 98 % of
    * the responses with tool calls had at most three.
@@ -424,8 +430,7 @@ export type CompactOptions = {
   loopId?: string;
   store: SessionStore;
   provider: Provider;
-  compaction?: Compaction;
-  maxToolResultChars?: number;
+  context?: Pick<ContextOptions, "compaction" | "keepRecentRatio" | "maxToolResultChars">;
   signal?: AbortSignal;
 }
 

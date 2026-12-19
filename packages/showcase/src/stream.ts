@@ -22,19 +22,24 @@ export type Turn = {
   error?: string;
   tool?: string;
   tools?: ToolRecord[];
+  // Number of completed tools at each summary, or a manual action after the reply.
+  compactions?: (number | "manual")[];
   scores?: Extract<Chunk, { type: "decision" }>["scores"];
 };
-export type Summary = { text: string; through: number; info?: Stats["compaction"] };
+export type Summary = { text: string; through: number; summarizedRefs?: string[]; info?: Stats["compaction"] };
 export type Session = { id: string; updated: number; connection?: string; turns: Turn[]; summary?: Summary };
 
 export function conversation(turns: Turn[], summary?: Summary, direct = false, prompt = "") {
+  // An output limit ends a valid turn. Keep its text so the model can continue it.
   const pairs = turns.flatMap((t, index) =>
-    index >= (summary?.through ?? 0) && t.done && conversational(t.request.kind) && !t.done.truncated
+    index >= (summary?.through ?? 0) && t.done && conversational(t.request.kind)
       ? [
           {
             question: t.request.prompt,
-            answer: direct ? t.text : t.text.slice(0, 8000),
-            tools: t.tools,
+            answer: t.text,
+            tools: index === summary?.through && summary.summarizedRefs
+              ? t.tools?.filter((tool) => !summary.summarizedRefs?.includes(tool.ref))
+              : t.tools,
             index,
           },
         ]
@@ -65,8 +70,9 @@ const failures: Record<string, string> = {
     "No shorter, complete summary was returned. Your chat is unchanged. Try another model or a shorter summary.",
   minute: "Minute limit reached. Try again in a minute.",
   busy: "All available slots are busy. Try again shortly.",
-  day: "Daily limit reached. Try again after midnight UTC or connect a provider.",
-  budget: "The demo budget is exhausted. Try again after midnight UTC or connect a provider.",
+  day: "Your network’s remaining budget cannot cover this call. Try a smaller model or connect a provider.",
+  budget:
+    "The shared demo budget cannot cover this call. Try again after midnight UTC or connect a provider.",
   max_turns: "The agent reached its turn limit. Try a simpler prompt or turn off tools.",
   timeout: "Time limit reached. Try a shorter response or a different model.",
   provider: "The model could not complete this request. Retry or switch models.",
@@ -74,7 +80,13 @@ const failures: Record<string, string> = {
   input: "Check the inputs and try again.",
 };
 
-export async function* readAnswer(run: Run, signal: AbortSignal, access?: Access, pcm?: ArrayBuffer) {
+export async function* readAnswer(
+  run: Run,
+  signal: AbortSignal,
+  access?: Access,
+  pcm?: ArrayBuffer,
+  javascript?: Access["javascript"],
+) {
   if (access) {
     for await (const event of execute(run, access, signal, pcm)) {
       if (event.type === "error") throw new AnswerError(failures[event.reason]);
@@ -94,7 +106,22 @@ export async function* readAnswer(run: Run, signal: AbortSignal, access?: Access
       : { "Content-Type": "application/json" },
     body: pcm ?? JSON.stringify(run),
   });
-  yield* decodeAnswer(response);
+  for await (const event of decodeAnswer(response)) {
+    if (event.type !== "javascript") {
+      yield event;
+      continue;
+    }
+    if (run.kind !== "agent" || !run.context?.javascript || !javascript)
+      throw new AnswerError("Unexpected JavaScript request. Review your tools and retry.");
+    const result = await javascript(event.code);
+    const reply = await fetch("/api/tool", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id: event.id, result }),
+      signal,
+    });
+    if (!reply.ok) throw new AnswerError("The tool request expired. Please retry.");
+  }
 }
 
 export async function* decodeAnswer(response: Response) {

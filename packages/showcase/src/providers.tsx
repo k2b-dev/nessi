@@ -16,7 +16,7 @@ import {
   Wrench,
   Braces,
 } from "lucide-solid";
-import { type Catalog, type Model } from "../models";
+import { demoCallsPerMinute, type Quota, type Catalog, type Model } from "../models";
 import { connection, type Connection, type Settings } from "./playground";
 import { euro, Note, Row } from "./controls";
 
@@ -452,7 +452,8 @@ export function Policies(p: {
   profile?: Connection;
   speech?: Connection;
   needsSpeechChoice: boolean;
-  left?: number;
+  outputLimit: number;
+  left?: Quota;
   spent: number;
   cancel: () => void;
   apply: (value: Partial<Settings>) => void;
@@ -470,15 +471,19 @@ export function Policies(p: {
         }}
       >
         <div class="pane-body">
-          <p>{p.profile?.alias ?? "Nessi demo"}</p>
+          <Show when={p.profile}>{(profile) => <p>{profile().alias}</p>}</Show>
           <Show when={!p.profile || (!p.needsSpeechChoice && !p.speech)}>
             <h3>Shared demo</h3>
-            <Row name="Network calls left today">{p.left ?? "Unavailable"}</Row>
-            <Row name="Per network">5 / minute · 30 / day</Row>
-            <Row name="Output limit">1,024 tokens per call</Row>
+            <Row name="Budget left today">{p.left ? euro(p.left.remainingMicros / 1e6) : "Unavailable"}</Row>
+            <Row name="Daily limit per network">{p.left ? euro(p.left.limitMicros / 1e6) : "Unavailable"}</Row>
+            <Row name="Rate limit">{demoCallsPerMinute} model calls per minute</Row>
+            <Row name="Output limit">{p.outputLimit.toLocaleString("en-US")} tokens per call</Row>
             <small>
-              Resets at 00:00 UTC. Each agent step, summary, schema retry or transcription uses one call.
-              The agent saves the last available call for its answer. The shared budget may run out earlier.
+              Resets at 00:00 UTC. Each call reserves its maximum estimated cost, including agent steps,
+              summaries and retries. A call may need more than the remaining balance.
+              We use reported prices when available, otherwise estimates based on usage and model rates.
+              Incomplete calls can keep their reservation. The shared budget may run out earlier.
+              The last available call before a minute or budget limit is reserved for an answer without tools.
             </small>
             <Note>
               The demo keeps a daily keyed hash of your network and request times for rate limiting. It does

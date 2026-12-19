@@ -4,7 +4,6 @@ import "@k2b/ui/v2.css";
 import {
   Settings,
   AudioLines,
-  BookOpen,
   ChevronDown,
   ChevronRight,
   Clock3,
@@ -16,6 +15,7 @@ import {
   Layers,
   MessageSquare,
   Mic,
+  Minimize2,
   Pencil,
   Play,
   Plug2,
@@ -25,6 +25,7 @@ import {
   Square,
   WandSparkles,
   Workflow,
+  Wrench,
   X,
 } from "lucide-solid";
 import { createEffect, createMemo, createSignal, For, Show, onCleanup, onMount } from "solid-js";
@@ -50,11 +51,10 @@ import {
   type Mode,
   type Kind,
 } from "../models";
-import { demo, descriptions, initialKind, labels, modeFor, options, type Connection } from "./playground";
+import { demo, formatBalance, initialKind, labels, modeFor, options, type Connection } from "./playground";
 import { workspace } from "./session";
 import { conversation, type Session, type Turn } from "./stream";
 import {
-  docs,
   repo,
   Details,
   dialogs,
@@ -71,10 +71,12 @@ import {
 } from "./controls";
 import { AddProvider, Policies, protocols } from "./providers";
 import { Trace, Inspector } from "./inspector";
-import { toolTokens } from "../agent";
+import { loadedTools, toolTokens } from "../agent";
 import { ContextSettings, General, Preferences, Prompts, type Section } from "./settings";
 import { attachmentInput, readFiles, type Attachment } from "./attachments";
-import { AgentTools, Composer, ContextMeter, FileButton, Chips } from "./composer";
+import { type ToolSetting, AgentTools, Composer, ContextMeter, FileButton, Chips } from "./composer";
+import { Approval, Artifact } from "./artifacts";
+import { Mascot } from "./mascot";
 import { dictation } from "./dictation";
 import { withTranscript } from "./audio";
 import "./style.css";
@@ -133,8 +135,12 @@ function App() {
       : "Choose a model with image input to attach images.";
   }
   const useClock = () => limits().tools && prefs.clock;
-  const example = () => demo(agent() && !useClock() ? "chat" : kind());
-  const useTools = () => limits().tools && (prefs.clock || prefs.contextTools || prefs.discovery);
+  const example = () => {
+    if (!agent()) return demo(kind());
+    if (!useClock()) return demo("chat");
+    if (prefs.javascript && prefs.files && prefs.charts) return demo("agent");
+    return { ...demo("agent"), prompt: "Use the clock tool to tell me the current time in UTC." };
+  };
   const [summarySelection, setSummarySelection] = createSignal<{ id: string; source?: string }>();
   const summaryId = () => (summarySelection()?.source === profile()?.id ? summarySelection()?.id : undefined);
   const setSummaryId = (id: string) => setSummarySelection({ id, source: profile()?.id });
@@ -154,16 +160,23 @@ function App() {
   const summaryChoice = () => summaryChoices().find((c) => c.id === summaryId());
   const config = createMemo(() => ({
     clock: useClock(),
+    javascript: limits().tools && prefs.javascript,
+    files: limits().tools && prefs.files,
+    charts: limits().tools && prefs.charts,
+    diffs: limits().tools && prefs.diffs,
     context: limits().tools && prefs.contextTools,
     discovery: limits().tools && prefs.discovery,
+    calculator: limits().tools && prefs.calculator,
+    orders: limits().tools && prefs.orders,
     meter: prefs.runtimeMeter,
     automatic: prefs.automatic,
     agent: limits().tools && prefs.agentCompact && prefs.contextTools,
     threshold: prefs.threshold,
+    keepRecentRatio: prefs.keepRecentRatio,
     prompt: compactPrompt(),
     model: summaryProfile()?.model.id ?? summaryChoice()?.id,
   }));
-  function toggleTool(key: "clock" | "contextTools" | "discovery") {
+  function toggleTool(key: ToolSetting) {
     const untouched = initial() && draft().prompt === example().prompt;
     w.settings({ [key]: !prefs[key] });
     if (untouched) edit({ prompt: example().prompt });
@@ -171,6 +184,10 @@ function App() {
   const draft = () => drafts[kind()] ?? example();
   const edit = (fields: Partial<ReturnType<typeof demo>>) => change(kind(), { ...draft(), ...fields });
   const output = () => (group() === "chat" ? Math.min(limits().output, maxTokens()) : maxOutputTokens);
+  const balance = createMemo(() => {
+    const quota = w.left();
+    return quota && formatBalance(quota);
+  });
   const route = () => profile()?.alias ?? "Nessi demo";
   const [validation, setValidation] = createSignal("");
   const media = matchMedia("(prefers-color-scheme: dark)");
@@ -191,6 +208,7 @@ function App() {
   onMount(() => {
     const observer = new ResizeObserver(() => {
       if (follow && !initial()) window.scrollTo(0, document.documentElement.scrollHeight);
+      updateDock();
     });
     observer.observe(playground);
     onCleanup(() => observer.disconnect());
@@ -243,15 +261,24 @@ function App() {
       restore();
     }
   });
+  function updateDock() {
+    const remaining = document.documentElement.scrollHeight - window.innerHeight - scrollY;
+    playground.classList.toggle("scrolled-up", !initial() && remaining >= 12);
+    if (remaining < 12) follow = true;
+  }
   function scroll() {
     header.style.setProperty("--shift", String(Math.min(1, Math.max(0, scrollY / 88))));
     if (scrollY < previousY) follow = false;
-    if (document.documentElement.scrollHeight - window.innerHeight - scrollY < 12) follow = true;
+    updateDock();
     previousY = scrollY;
   }
   onMount(() => {
     window.addEventListener("scroll", scroll, { passive: true });
-    onCleanup(() => window.removeEventListener("scroll", scroll));
+    window.addEventListener("resize", updateDock);
+    onCleanup(() => {
+      window.removeEventListener("scroll", scroll);
+      window.removeEventListener("resize", updateDock);
+    });
     restore();
     window.addEventListener("popstate", back);
   });
@@ -406,6 +433,7 @@ function App() {
     ));
   }
   function settings(section: Section = "general", form?: { saved?: Connection }) {
+    if (section === "policy") void w.quota();
     open(
       "Settings",
       () => (
@@ -428,6 +456,7 @@ function App() {
           ) : section === "context" ? (
             <ContextSettings
               prefs={prefs}
+              windowTokens={limits().window}
               update={w.settings}
               models={summaryChoices()}
               selected={summaryChoice()?.id ?? ""}
@@ -448,6 +477,7 @@ function App() {
               profile={profile()}
               speech={speechProfile()}
               needsSpeechChoice={needsSpeechChoice()}
+              outputLimit={limitsFor(demoModel("chat")).output}
               left={w.left()}
               spent={w.spent()}
               cancel={close}
@@ -738,7 +768,24 @@ function App() {
       />
     ));
   }
-  const specs = createMemo(() => (agent() && useTools() ? toolTokens(config()) : 0));
+  const loaded = createMemo(() => {
+    if (!agent() || !limits().tools) return [];
+    const last = current.turns.at(-1);
+    const pending = w.running() && !last?.done && !last?.error ? last?.tools : undefined;
+    return loadedTools(config(), activeContext().history, pending);
+  });
+  const useTools = () => loaded().length > 0;
+  const specs = createMemo(() => toolTokens(loaded()));
+  function inspectTools() {
+    open("Agent tools", () => (
+      <AgentTools
+        supported={limits().tools}
+        prefs={prefs}
+        loaded={new Set(loaded().map((t) => t.def.name))}
+        toggle={toggleTool}
+      />
+    ), "tool-dialog");
+  }
   const used = createMemo(() => {
     if (group() !== "chat") return 0;
     return (
@@ -748,6 +795,7 @@ function App() {
         ...attachmentInput(files()),
         kind: agent() && !useTools() ? "chat" : kind(),
         systemPrompt: system(),
+        context: agent() ? config() : undefined,
         history: activeContext().history,
         summary: current.summary?.text,
       })
@@ -800,46 +848,80 @@ function App() {
       return setValidation("Check the input length, model settings and attachments.");
     setValidation("");
     const access = c && w.access(c);
+    follow = true;
     if (compact) {
       const sessionId = current.id;
       setCompacting(true);
       void w
         .run(input, model(), c?.id, access, { indices: compactable().indices, summaryProfile: secondary })
         .then((error) => {
-          if (current.id !== sessionId) return;
-          if (error) setValidation(error);
-          else notify("Context compacted");
+          if (current.id === sessionId && error) setValidation(error);
         })
         .finally(() => setCompacting(false));
       return;
     }
-    follow = true;
     requestAnimationFrame(() => {
       if (follow && !initial()) window.scrollTo(0, document.documentElement.scrollHeight);
     });
     if (current.local) history.replaceState({ session: current.id }, "");
     const names = fileNames();
-    void w.run(input, model(), c?.id, access, {
-      files: names.length ? names : undefined,
-      indices: activeContext().indices,
-      summaryProfile: secondary,
-    });
+    const sessionId = current.id;
+    void w
+      .run(input, model(), c?.id, access, {
+        files: names.length ? names : undefined,
+        indices: activeContext().indices,
+        summaryProfile: secondary,
+      })
+      .finally(() => {
+        if (current.id !== sessionId || busy() || document.querySelector("dialog[open]")) return;
+        focus();
+      });
     setFiles([]);
     edit({ prompt: "" });
+  }
+  function Compaction(p: { active?: boolean }) {
+    return (
+      <div class="compaction" role="status" aria-atomic="true">
+        <Show when={p.active} fallback={
+          <button onClick={inspectContext} title="Inspect current context">
+            <Minimize2 size={14} aria-hidden="true" />
+            Context compacted
+          </button>
+        }>
+          <span>
+            <Minimize2 size={14} aria-hidden="true" />
+            Context compacting<span class="compaction-dots" aria-hidden="true"><i>.</i><i>.</i><i>.</i></span>
+          </span>
+        </Show>
+      </div>
+    );
   }
   function Answer(p: { turn: Turn }) {
     const t = p.turn;
     return (
       <div class="answer">
-        <Show when={t.done?.compaction}>
-          {(c) => (
-            <button class="summary-note" onClick={inspectContext}>
-              <Layers size={14} />
-              {c().applied ? "Context compacted" : "Summary skipped"} · {c().model}
-            </button>
-          )}
+        <Show when={t.done?.compaction?.applied === false}>
+          <button class="summary-note" onClick={inspectContext}>
+            <Layers size={14} />
+            Summary skipped · {t.done?.compaction?.model}
+          </button>
         </Show>
-        <For each={t.tools}>{(tool) => <Trace tool={tool} />}</For>
+        <Show when={t.compactions?.includes(0) || (t.done?.compaction?.applied && !t.compactions?.some(Number.isInteger))}>
+          <Compaction />
+        </Show>
+        <For each={t.tools}>{(tool, i) => (
+          <>
+            <Trace tool={tool} />
+            <Artifact tool={tool} />
+            <Show when={t.compactions?.includes(i() + 1)}><Compaction /></Show>
+          </>
+        )}</For>
+        <Show when={current.turns.at(-1) === t && !compacting() && w.summarizing()}>
+          <Compaction active />
+        </Show>
+        <Show when={current.turns.at(-1) === t && w.approval()} keyed>
+          {(pending) => <Approval code={pending.code} decide={pending.decide} />}
+        </Show>
         <Show when={t.tool}>
           <div class="agent-tool">
             <Workflow />
@@ -875,6 +957,9 @@ function App() {
           >
             <Source text={t.text} />
           </Show>
+        </Show>
+        <Show when={t.done?.toolsLimited && !t.tools?.length}>
+          <small>The last available demo call was reserved for an answer without tools. Check Usage &amp; policies.</small>
         </Show>
         <Show when={t.done?.truncated}>
           <small>Output limit reached. The answer is incomplete.</small>
@@ -914,16 +999,12 @@ function App() {
         <div class="author">
           <Mark name={t.model.name} />
           <b>{t.model.name}</b>
-          <span>{route()}</span>
+          <Show when={profile()}>{(c) => <span>{c().alias}</span>}</Show>
         </div>
         <Answer turn={t} />
-        <Show when={!t.done && !t.error && !t.text && !t.scores}>
+        <Show when={!t.done && !t.error && !t.text && !t.scores && !w.approval() && !w.summarizing()}>
           <p role="status" class="pending">
-            {w.summarizing()
-              ? "Compacting context…"
-              : t.tools?.length || t.tool
-                ? "Using tool result…"
-                : "Waiting for a response…"}
+            {t.tools?.length || t.tool ? "Using tool result…" : "Waiting for a response…"}
           </p>
         </Show>
         <Show when={t.error}>
@@ -936,12 +1017,14 @@ function App() {
           {(s) => (
             <div class="meta">
               <div class="actions">
-                <IconButton
-                  title="Copy response"
-                  click={() => copy(t.scores ? JSON.stringify(t.scores, null, 2) : t.text)}
-                >
-                  <Copy />
-                </IconButton>
+                <Show when={t.scores || t.text.trim()}>
+                  <IconButton
+                    title="Copy response"
+                    click={() => copy(t.scores ? JSON.stringify(t.scores, null, 2) : t.text)}
+                  >
+                    <Copy />
+                  </IconButton>
+                </Show>
                 <IconButton title="Response details" click={details}>
                   <Info />
                 </IconButton>
@@ -957,6 +1040,9 @@ function App() {
               </div>
             </div>
           )}
+        </Show>
+        <Show when={t.compactions?.includes("manual") || (current.turns.at(-1) === t && compacting())}>
+          <Compaction active={current.turns.at(-1) === t && compacting()} />
         </Show>
       </article>
     );
@@ -1006,10 +1092,18 @@ function App() {
               by K2B
             </a>
             <nav>
-              <a href={docs} target="_blank" rel="noreferrer" aria-label="Docs">
-                <BookOpen />
-                <span>Docs</span>
-              </a>
+              <Show when={!profile() && model().id}>
+                <button
+                  class="quota"
+                  title="Usage & policies · Shared demo · Resets at 00:00 UTC"
+                  aria-label={balance() ? balance() + " left today" : "Check demo budget"}
+                  disabled={busy()}
+                  onClick={() => settings("policy")}
+                >
+                  <span>{balance() ?? "–"}</span>
+                  <span>left</span>
+                </button>
+              </Show>
               <a href={repo} target="_blank" rel="noreferrer" aria-label="GitHub">
                 <GitHub />
                 <span>GitHub</span>
@@ -1027,36 +1121,28 @@ function App() {
                 </button>
               </Show>
               <button
-                class="recents"
+                class="nav-icon"
                 title="History"
                 aria-label="History"
                 disabled={busy()}
                 onClick={library}
               >
                 <Clock3 />
-                <span>History</span>
               </button>
               <button
-                class="preferences-button"
+                class="nav-icon"
                 title="Settings"
                 aria-label="Settings"
                 disabled={busy()}
                 onClick={() => settings()}
               >
                 <Settings />
-                <span>Settings</span>
               </button>
             </nav>
           </div>
         </header>
         <div class="middle">
           <section class="playground" ref={playground}>
-            <div class="intro">
-              <h1>Nessi Playground</h1>
-              <p>
-                {agent() && !useClock() ? "Chat with a model or dictate a message." : descriptions[mode()]}
-              </p>
-            </div>
             <div id="panel" class={initial() ? "setup" : "result"}>
               <Show when={!initial()}>
                 <div class="feed">
@@ -1085,6 +1171,7 @@ function App() {
                 </For>
               </div>
               <div class={initial() ? "flat" : "dock"}>
+                <Mascot working={!!w.running()} />
                 <Composer busy={busy()} drop={drop}>
                   <Show when={!voice.active()} fallback={<voice.View />}>
                     <Show when={mode() === "generate"}>
@@ -1181,12 +1268,18 @@ function App() {
                         <ChevronDown size={14} />
                       </button>
                       <Show when={agent()}>
-                        <AgentTools
-                          supported={limits().tools}
-                          prefs={prefs}
-                          busy={busy()}
-                          toggle={toggleTool}
-                        />
+                        <button
+                          class="tool-picker ib"
+                          aria-haspopup="dialog"
+                          aria-label={`Tools · ${loaded().length} loaded`}
+                          title={`Agent tools · ${loaded().length} loaded`}
+                          disabled={busy()}
+                          onClick={inspectTools}
+                        >
+                          <Wrench />
+                          <span>Tools</span>
+                          <b>{loaded().length}</b>
+                        </button>
                       </Show>
                       <div class="spacer" />
                       <Show when={agent()}>
@@ -1206,6 +1299,7 @@ function App() {
                           used={used()}
                           capacity={limits().window}
                           demo={!profile()}
+                          modelWindow={model().limits?.modelWindow}
                           omitted={activeContext().omitted}
                           summary={current.summary?.text}
                           busy={busy()}
@@ -1243,6 +1337,10 @@ function App() {
                   </p>
                 </Show>
               </div>
+            </div>
+            <div class="intro">
+              <h1>Build streaming agents in TypeScript with <code>nessi<span>()</span></code>.</h1>
+              <p>You control the context, approve tool calls and track what each run costs.</p>
             </div>
           </section>
         </div>

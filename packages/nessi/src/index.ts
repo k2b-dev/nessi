@@ -16,6 +16,7 @@ export { cloneLoopAggregate, cloneUsage, mergeLoopAggregates, mergeUsage } from 
 export type {
   // Core
   NessiOptions,
+  ContextOptions,
   NessiLoop,
   CoalesceOptions,
   SteeringContext,

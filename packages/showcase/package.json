@@ -9,11 +9,14 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@jitl/quickjs-wasmfile-release-sync": "0.32.0",
     "@k2b/nessi": "workspace:*",
     "@k2b/ui": "0.73.1",
+    "diff": "9.0.0",
     "ipaddr.js": "^2.2.0",
     "lucide-solid": "^1.91.0",
     "pdfjs-dist": "6.5.438",
+    "quickjs-emscripten-core": "0.32.0",
     "shiki": "4.6.1",
     "solid-js": "^1.9.10",
     "zod": "^4.3.0"

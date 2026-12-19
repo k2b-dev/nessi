@@ -43,7 +43,7 @@ describe("context estimate for files", () => {
       provider,
       store,
       systemPrompt: "test",
-      compaction: () => { called = true; return {}; },
+      context: { compaction: () => { called = true; return {}; } },
     })) { /* drain */ }
     expect(called).toBe(false);
   });

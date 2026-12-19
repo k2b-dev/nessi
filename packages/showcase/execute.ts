@@ -1,5 +1,6 @@
 import { meter, validUsage } from "./pricing";
-import { agentTools, restoreStore, toolOutput } from "./agent";
+import { toolDiscovery } from "@k2b/nessi/tools";
+import { toolCatalog, restoreStore, toolOutput } from "./agent";
 import { compact, nessi } from "@k2b/nessi";
 import {
   openAICompatible,
@@ -15,6 +16,8 @@ import {
 import { z } from "zod";
 import {
   conversational,
+  javascriptInput,
+  javascriptResult,
   summaryLimit,
   maxSummaryChars,
   toolRecord,
@@ -103,6 +106,7 @@ export async function* execute(
   let firstMs: number | undefined, usage: Usage | undefined, seconds: number | undefined;
   let compactionStats: Stats["compaction"];
   let visible = false,
+    hasArtifact = false,
     truncated = false;
   function text(value: string): Chunk {
     if (value.trim()) {
@@ -177,19 +181,28 @@ export async function* execute(
         };
       };
       const main = modelInfo ? { ...provider, contextWindow: limitsFor(modelInfo).window } : provider;
+      const catalog = kind === "agent" ? toolCatalog(cfg, access.javascript) : [];
+      const tools = kind === "agent" && cfg?.discovery ? toolDiscovery(catalog) : catalog;
+      const context = {
+        compaction,
+        keepRecentRatio: cfg?.keepRecentRatio,
+        maxToolResultChars: cfg?.context ? 1200 : undefined,
+      };
       const stream = run.compact
-        ? compact({ store, provider: main, compaction, signal })
+        ? compact({ store, provider: main, context, signal })
         : agent
           ? nessi({
               ...options,
               provider: main,
               store,
-              tools: kind === "agent" ? agentTools(cfg) : [],
-              maxTurns: cfg?.discovery ? 5 : 3,
-              maxToolResultChars: cfg?.context ? 1200 : undefined,
-              meter: cfg?.meter,
-              compaction: cfg?.automatic || (cfg?.agent && cfg.context) ? compaction : false,
-              compactionThreshold: cfg?.automatic ? cfg.threshold : false,
+              tools,
+              maxTurns: cfg?.discovery || cfg?.javascript || cfg?.files || cfg?.charts || cfg?.diffs ? 10 : 3,
+              context: {
+                ...context,
+                meter: cfg?.meter,
+                compaction: cfg?.automatic || (cfg?.agent && cfg.context) ? compaction : false,
+                compactionThreshold: cfg?.automatic ? cfg.threshold : false,
+              },
             })
           : provider.stream({
               systemPrompt,
@@ -223,6 +236,14 @@ export async function* execute(
           separateTurn = false;
         }
         if (event.type === "block_end") blocks.delete(event.blockId);
+        if (event.type === "tool_action_request") {
+          const tool = catalog.find((t) => t.def.name === event.name);
+          if (tool?.kind !== "client" || event.name !== "run_javascript" || !("push" in stream))
+            throw Error("Unexpected client action");
+          const result = await tool.execute(javascriptInput.parse(event.args));
+          signal.throwIfAborted();
+          stream.push({ type: "tool_result", callId: event.callId, result });
+        }
         if (event.type === "tool_execution_start") args.set(event.callId, JSON.stringify(event.args));
         if (event.type === "tool_execution_end") {
           const ref = store
@@ -232,11 +253,17 @@ export async function* execute(
             name: event.name,
             ref,
             args: args.get(event.callId),
-            result: toolOutput(event.result),
+            result: event.name === "run_javascript" ? JSON.stringify(event.result) : toolOutput(event.result),
             hidden: false,
-            error: !!event.isError,
+            error:
+              !!event.isError ||
+              (event.name === "run_javascript" && !javascriptResult.safeParse(event.result).data?.ok),
           });
-          if (record.success) yield { type: "tool", tool: record.data };
+          if (record.success) {
+            if (!record.data.error && ["plot_chart", "create_file", "diff_text"].includes(record.data.name))
+              hasArtifact = true;
+            yield { type: "tool", tool: record.data };
+          }
         }
         if (event.type === "compaction_start") {
           previousCalls = billing.calls();
@@ -280,7 +307,12 @@ export async function* execute(
               yield { type: "error", reason: "compaction" };
               return;
             }
-            yield { type: "summary", text: value, count };
+            // Inside an agent task the prompt stays active, but earlier tool batches do not.
+            const lastUser = entries.findLastIndex((e) => e.message.role === "user");
+            const summarizedRefs = entries.slice(lastUser + 1).flatMap((e) =>
+              e.seq <= event.through && e.ref ? [e.ref] : [],
+            );
+            yield { type: "summary", text: value, count, summarizedRefs: summarizedRefs.length ? summarizedRefs : undefined };
             if (run.compact) visible = true;
           } else yield { type: "compacting", active: false };
         }
@@ -322,7 +354,7 @@ export async function* execute(
   signal.throwIfAborted();
   usage = validUsage(usage);
   const price = billing.total();
-  if (!visible) yield { type: "error", reason: "empty" };
+  if (!visible && !hasArtifact) yield { type: "error", reason: "empty" };
   else
     yield {
       type: "done",

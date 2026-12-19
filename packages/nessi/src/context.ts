@@ -1,4 +1,4 @@
-import type { Message, NessiOptions, SessionStore, StoreEntry, Tool, Usage } from "./types.js";
+import type { Message, ContextOptions, SessionStore, StoreEntry, Tool, Usage } from "./types.js";
 import { closeUnansweredToolCalls, projectHistoricalToolResults, truncateToolResults } from "./utils.js";
 
 export function project(entries: StoreEntry[], loopId: string, limit?: number): Message[] {
@@ -36,7 +36,7 @@ export function isBuiltin(tool: Tool): tool is Builtin {
 
 export function withMeter(
   messages: Message[],
-  meter: NonNullable<NessiOptions["meter"]>,
+  meter: NonNullable<ContextOptions["meter"]>,
   data: {
     estimatedTokens: number;
     window?: number;

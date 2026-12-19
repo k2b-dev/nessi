@@ -1,10 +1,11 @@
 # Migrating a durable agent from 2.x
 
-Use the [3.0 API guide](README.md#upgrading-from-2x) for the public contract.
+See the [2.x migration notes](README.md#upgrading-from-2x) and the
+[context changes in 4.0](README.md#upgrading-from-30).
 Upgrade the session adapter before switching on the new context features.
 Test with a copy of a session containing both completed and pending tools.
 
-1. Replace the former `compact` callback with `compaction`. A resolver returns
+1. Replace the former `compact` callback with `context.compaction`. A resolver returns
    summary settings and receives a cancellation signal. The library selects the
    checkpoint and validates the completion. Use a fixed threshold outside
    the resolver. The default is 85% of the model window.
@@ -33,8 +34,8 @@ Cloud currently pins 2.0.0. Changing the version alone will break the build.
 - In `executor.ts` migrate both the chat loop and standalone operation.
   Check `compaction_end.applied` before marking a summary complete. Update
   the authoring budget wrapper in `code-authoring-turn.ts`. Preserve the 75%
-  policy with an allowance for output. The former variable count of recent
-  exchanges and authoring-specific trigger need a separate policy decision.
+  policy with an allowance for output. Set `context.keepRecentRatio` for the
+  desired share of the main model window.
 - In the session adapter route summary appends to the existing transactional
   `compactMessages` operation. Preserve visibility checks, plan metadata,
   original messages and retained user inputs. Support stable references and

@@ -1,7 +1,18 @@
 import { defineTool, memoryStore, toolToSpec, type Tool } from "@k2b/nessi";
 import { getTime, context, toolDiscovery } from "@k2b/nessi/tools";
 import { z } from "zod";
-import { estimateTokens, type Run } from "./models";
+import {
+  estimateTokens,
+  javascriptInput,
+  javascriptResult,
+  chartInput,
+  diffInput,
+  fileInput,
+  type Run,
+  type Pair,
+  type ToolRecord,
+  type Access,
+} from "./models";
 
 const calculate = defineTool({
   name: "calculate",
@@ -31,19 +42,70 @@ const orders = defineTool({
   })),
 );
 
-export function agentTools(config?: Run["context"]): Tool[] {
+const file = defineTool({
+  name: "create_file",
+  description: "Attach a downloadable UTF-8 file. Supply a filename and the full text.",
+  inputSchema: fileInput,
+}).server(async ({ name }) => ({ attached: name }));
+
+const chart = defineTool({
+  name: "plot_chart",
+  description:
+    "Visualize data as a bar (default), pie (nonnegative, positive total) or line chart (2+ points). " +
+    "Pass values in display order in bars. Include units in the title.",
+  inputSchema: chartInput,
+}).server(async ({ title }) => ({ displayed: title }));
+
+const diff = defineTool({
+  name: "diff_text",
+  description: "Show changes between two versions of text or code in the chat.",
+  inputSchema: diffInput,
+}).server(async () => ({ displayed: true }));
+
+function scriptTool(javascript: Access["javascript"]) {
+  return defineTool({
+    name: "run_javascript",
+    description:
+      "Run synchronous JavaScript in a browser sandbox after approval. Supply a function body with an explicit return of a small JSON value. No console, network, DOM or files.",
+    inputSchema: javascriptInput,
+    outputSchema: javascriptResult,
+  }).client(({ code }) => {
+    if (!javascript) throw Error("JavaScript unavailable");
+    return javascript(code);
+  });
+}
+
+export function toolCatalog(config?: Run["context"], javascript?: Access["javascript"]): Tool[] {
   return [
     ...(config?.clock !== false ? [getTime()] : []),
+    ...(config?.javascript ? [scriptTool(javascript)] : []),
+    ...(config?.files ? [file] : []),
+    ...(config?.charts ? [chart] : []),
+    ...(config?.diffs ? [diff] : []),
     ...(config?.context ? [context({ compact: config.agent })] : []),
-    ...(config?.discovery ? toolDiscovery([calculate, orders]) : []),
+    ...((config?.calculator ?? config?.discovery) ? [calculate] : []),
+    ...((config?.orders ?? config?.discovery) ? [orders] : []),
   ];
 }
 
-export function toolTokens(config: Run["context"]) {
-  return estimateTokens(JSON.stringify(agentTools(config).map(toolToSpec)));
+// Mirror toolDiscovery for the meter and inspector. The loop binds the actual tools itself.
+export function loadedTools(config: Run["context"], history: Pair[], pending: ToolRecord[] = []) {
+  const catalog = toolCatalog(config);
+  if (!config?.discovery) return catalog;
+  const loaded = new Set<string>();
+  for (const record of [...history.flatMap((pair) => pair.tools ?? []), ...pending]) {
+    if (record.name !== "load_tools" || record.error) continue;
+    // toolRecord validates the result before it enters the conversation.
+    for (const name of JSON.parse(record.result).loaded) loaded.add(name);
+  }
+  return [...toolDiscovery(catalog), ...catalog.filter((t) => loaded.has(t.def.name))];
 }
 
-// Reconstruct only completed pairs as data. Never replay a client-supplied call.
+export function toolTokens(tools: Tool[]) {
+  return tools.length ? estimateTokens(JSON.stringify(tools.map(toolToSpec))) : 0;
+}
+
+// Reconstruct the conversation as data. Never replay a client-supplied call.
 export async function restoreStore(run: Run) {
   const store = memoryStore();
   if (run.summary)

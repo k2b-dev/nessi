@@ -100,26 +100,21 @@ Always switch on `event.type`:
 
 ```ts
 const textBlocks = new Set<string>();
-const thinkingBlocks = new Set<string>();
 
 for await (const event of provider.stream({ messages })) {
   switch (event.type) {
     case "block_start":
       if (event.kind === "text") textBlocks.add(event.blockId);
-      if (event.kind === "thinking") thinkingBlocks.add(event.blockId);
       break;
     case "block_delta":
       if (textBlocks.has(event.blockId)) process.stdout.write(event.delta);
-      if (thinkingBlocks.has(event.blockId)) {
-        console.error(event.delta);
-      }
       break;
     case "block_end":
       if (event.block.type === "tool_call") {
-        await handleToolCall(event.block);
+        // Collect the call here. Check the final response before execution.
+        console.log("Requested tool", event.block.name);
       }
       textBlocks.delete(event.blockId);
-      thinkingBlocks.delete(event.blockId);
       break;
     case "issue":
       if (event.issue.kind === "provider_error" || event.issue.kind === "timeout") {
@@ -176,13 +171,11 @@ for await (const event of loop) {
 
 ## Tool-stream invariants
 
-Apps should execute tools only from final `tool_call` content blocks:
-
-```ts
-if (event.type === "block_end" && event.block.type === "tool_call") {
-  await executeTool(event.block.name, event.block.args);
-}
-```
+A final `tool_call` block only completes the arguments. The response may
+still fail or be cut off. With the provider API, wait for a successful
+finish, check permissions and validate the arguments before running a tool.
+See the [complete tool round trip](tools-and-errors.md#one-shot-tool-call-flow).
+The managed `nessi()` loop handles execution itself.
 
 Provider adapters do not expose half-open tool starts as public blocks.
 Set `toolArgsPreview: true` on `provider.stream()` or root `nessi()` to receive
@@ -230,7 +223,7 @@ After `compaction_start`, Nessi emits `compaction_end` even when the compaction
 operation fails; the failure is reported as `issue` before the final `loop_end`.
 
 ```ts
-for await (const event of compact({ store, provider })) {
+for await (const event of compact({ store, provider, context: { keepRecentRatio: 0.2 } })) {
   switch (event.type) {
     case "loop_start":
       break;
@@ -318,10 +311,15 @@ tool calls stay unanswered in the store. A later loop without `input` resumes
 calls of a completed answer, for example one waiting for approval, but never
 calls from an answer that was aborted while being generated
 (`stopReason: "interrupted"`) or cut off (`"max_tokens"`). See [recovery and approvals](tools-and-errors.md#recovery-and-approvals)
-for the replay rules and the optional start marker. In 3.0, use `compaction: true` or a resolver such as
-`compaction: async ({ agentId, signal }) => ({ provider, prompt: await getPrompt(agentId, signal) })`.
-Nessi calls it only at a safe boundary. Use `compactionThreshold: 0.75` to
-change the default of 0.85. Use `false` to disable the threshold.
+for the replay rules and the optional start marker. Use `context: { compaction: true }`
+or set `context.compaction` to a resolver such as
+`async ({ agentId, signal }) => ({ provider, prompt: await getPrompt(agentId, signal) })`.
+Nessi calls it only at a safe boundary. Set `context.compactionThreshold`
+to change the default of 0.85 or use `false` to disable the threshold.
+Both `compact()` and `nessi()` accept `context.keepRecentRatio` from 0 to 1.
+The default targets 20% of the main model window for recent messages.
+Automatic summaries cap this target at half the trigger threshold.
+Zero retains the current request and the newest safe group.
 Check `compaction_end.applied` before displaying success. A summary uses a
 separate model request. The loop aggregate already includes its usage.
 The summary uses the provider’s default reasoning settings. Override them

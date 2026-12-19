@@ -92,16 +92,21 @@ export function toolDiscovery(catalog: readonly Tool[]): Tool[] {
   if (tools.size !== catalog.length) throw Error("Duplicate catalog name");
   const search = defineTool({
     name: "search_tools",
-    description: "Search the available tool catalog by keyword. Use load_tools before calling a match.",
-    inputSchema: z.object({ query: z.string().max(200) }),
+    description:
+      'Search tool names and descriptions. For multiple needs, send one array of keywords in a single call. ' +
+      'Use "" to list up to 20 tools. Load matches together with load_tools before calling them.',
+    inputSchema: z.object({
+      query: z.union([z.string().max(200), z.array(z.string().max(200).trim().min(1)).min(1).max(10)]),
+    }),
     replay: "safe",
   }).server(async ({ query }) => {
-    const terms = query.toLowerCase().split(/\s+/).filter(Boolean);
+    const text = Array.isArray(query) ? query.join(" ") : query;
+    const terms = text.toLowerCase().split(/\s+/).filter(Boolean);
     return [...tools.values()]
-      .filter(
-        ({ def }) =>
-          terms.some((term) => (def.name + " " + def.description).toLowerCase().includes(term)) || !terms.length,
-      )
+      .filter(({ def }) => {
+        const searchable = (def.name + " " + def.description).toLowerCase();
+        return !terms.length || terms.some((term) => searchable.includes(term));
+      })
       .slice(0, 20)
       .map(({ def }) => ({ name: def.name, description: def.description }));
   });

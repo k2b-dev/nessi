@@ -2,7 +2,18 @@ import { chatProvider } from "../execute";
 import { costReader } from "../pricing";
 import { createSignal, onCleanup, onMount } from "solid-js";
 import { createStore } from "solid-js/store";
-import { type Run, type Model, type Access, type Stats } from "../models";
+import { sandbox } from "./sandbox";
+import {
+  approvalMs,
+  runTimeout,
+  type JavascriptResult,
+  quotaSchema,
+  type Quota,
+  type Run,
+  type Model,
+  type Access,
+  type Stats,
+} from "../models";
 import { AnswerError, acceptedSummary, readAnswer, type Summary, type Turn, type Session } from "./stream";
 
 import { load, type Connection, type Settings } from "./playground";
@@ -47,20 +58,42 @@ export function workspace() {
   );
   const [running, setRunning] = createSignal<AbortController>();
 
+  const [approval, setApproval] = createSignal<{ code: string; decide: (approved: boolean) => void }>();
   const [summarizing, setSummarizing] = createSignal(false);
-  const [left, setLeft] = createSignal<number>();
+  const [left, setLeft] = createSignal<Quota>();
   let quotaVersion = 0;
   async function quota() {
     const version = ++quotaVersion;
     try {
       const r = await fetch("/api/quota", { signal: AbortSignal.timeout(6000) });
-      const data = await r.json();
-      if (version === quotaVersion) setLeft(data.remaining);
+      const data = quotaSchema.parse(await r.json());
+      if (version === quotaVersion) setLeft(data);
     } catch {
       if (version === quotaVersion) setLeft(undefined);
     }
   }
-  onMount(quota);
+  onMount(() => {
+    const refresh = () => {
+      if (!document.hidden) void quota();
+    };
+    let midnight: number;
+    function scheduleReset() {
+      midnight = window.setTimeout(
+        () => {
+          refresh();
+          scheduleReset();
+        },
+        86400000 - (Date.now() % 86400000),
+      );
+    }
+    refresh();
+    scheduleReset();
+    document.addEventListener("visibilitychange", refresh);
+    onCleanup(() => {
+      window.clearTimeout(midnight);
+      document.removeEventListener("visibilitychange", refresh);
+    });
+  });
   // Another tab may have added or deleted chats while this one was open.
   function sync(event: StorageEvent) {
     if (
@@ -143,17 +176,49 @@ export function workspace() {
     const { kind, prompt, instruction, criteria, maxTokens, compact } = input;
     const { files, indices = [], summaryProfile } = options;
     let through: number | undefined, hidden: string[] | undefined;
+    let summarizedRefs: string[] | undefined;
     const request = { kind, prompt, instruction, criteria, maxTokens, model: input.model };
     let summaryText = "";
     const controller = new AbortController();
-    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(50000)]);
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(runTimeout(input) + 5000)]);
     const index = current.turns.length;
+    function markCompaction(position: number | "manual") {
+      const turn = position === "manual" ? index - 1 : index;
+      setCurrent("turns", turn, "compactions", (marks = []) =>
+        marks.includes(position) ? marks : [...marks, position],
+      );
+    }
     if (!compact) setCurrent("turns", index, { request, model, files, text: "" });
     setRunning(controller);
     let stats: Stats | undefined;
     let blocked: string | undefined;
+    let declined = false;
+    async function javascript(code: string): Promise<JavascriptResult> {
+      signal.throwIfAborted();
+      if (declined) return { ok: false, error: "JavaScript was declined for this run." };
+      const approved = await new Promise<boolean>((resolve) => {
+        const cancel = () => decide(false);
+        const timer = setTimeout(cancel, approvalMs);
+        function decide(value: boolean) {
+          if (approval()?.decide !== decide) return;
+          clearTimeout(timer);
+          signal.removeEventListener("abort", cancel);
+          setApproval(undefined);
+          resolve(value);
+        }
+        signal.addEventListener("abort", cancel, { once: true });
+        setApproval({ code, decide });
+      });
+      signal.throwIfAborted();
+      if (!approved) {
+        declined = true;
+        return { ok: false, error: "Approval declined or expired. Do not retry." };
+      }
+      return sandbox(code, signal);
+    }
     const direct = route && {
       ...route,
+      javascript,
       summary: summaryProfile
         ? {
             model: summaryProfile.model,
@@ -166,7 +231,7 @@ export function workspace() {
       },
     };
     try {
-      for await (const chunk of readAnswer(input, signal, direct)) {
+      for await (const chunk of readAnswer(input, signal, direct, undefined, javascript)) {
         signal.throwIfAborted();
         switch (chunk.type) {
           case "tool":
@@ -176,14 +241,17 @@ export function workspace() {
             setSummarizing(chunk.active);
             break;
           case "summary":
-            setSummarizing(false);
             summaryText = chunk.text;
+            summarizedRefs = chunk.summarizedRefs;
             through =
-              chunk.count === 0
+              chunk.count === 0 || summarizedRefs?.length
                 ? index
                 : indices[chunk.count - 1] === undefined
                   ? undefined
                   : indices[chunk.count - 1] + 1;
+            if (!compact && through !== undefined && summaryText.trim())
+              markCompaction(current.turns[index].tools?.length ?? 0);
+            setSummarizing(false);
             break;
           case "visibility":
             hidden = chunk.hidden;
@@ -209,7 +277,8 @@ export function workspace() {
           { ...stats, truncated: !!compact && stats.truncated },
           through,
         );
-        setCurrent("summary", { ...summary, info: stats.compaction });
+        setCurrent("summary", { ...summary, summarizedRefs, info: stats.compaction });
+        if (compact) markCompaction("manual");
       }
       if (!compact) {
         if (hidden)
@@ -238,9 +307,11 @@ export function workspace() {
                 ? "Request failed. Check your key, model and browser access."
                 : "Connection failed. Please retry.");
       if (compact) return error;
-      setCurrent("turns", index, "error", error);
+      // A failed run never commits its streamed summary to the session.
+      setCurrent("turns", index, { error, compactions: undefined });
     } finally {
       // Releasing the UI can synchronously restore a different session on browser Back.
+      controller.abort();
       persist(connection);
       setSummarizing(false);
       setRunning(undefined);
@@ -249,6 +320,7 @@ export function workspace() {
   }
   return {
     settings,
+    approval,
     summarizing,
     restoreHistory(connection?: string) {
       if (running()) return;
