@@ -62,7 +62,6 @@ test("pending approvals leave capacity for other demo requests and release it on
 
 test("browser tools are individually enabled and only JavaScript needs a client response", () => {
   const settings = contextConfig.parse({
-    clock: false,
     context: false,
     discovery: false,
     meter: false,
@@ -72,12 +71,9 @@ test("browser tools are individually enabled and only JavaScript needs a client 
     prompt: "",
   });
   expect(toolCatalog(settings)).toEqual([]);
-  const tools = toolCatalog({ ...settings, files: true, charts: true, javascript: true, diffs: true });
+  const tools = toolCatalog({ ...settings, javascript: true });
   expect(tools.map((tool) => tool.def.name)).toEqual([
     "run_javascript",
-    "create_file",
-    "plot_chart",
-    "diff_text",
   ]);
   expect(tools.filter((tool) => tool.kind === "client").map((tool) => tool.def.name)).toEqual([
     "run_javascript",
@@ -115,7 +111,7 @@ import { evaluate } from "../src/quickjs";
 
 test("QuickJS runs only isolated, bounded computations", async () => {
   const module = await newQuickJSWASMModuleFromVariant(release);
-  const run = (code: string) => evaluate(module, code);
+  const run = (code: string) => evaluate(module, code).result;
   expect(run("globalThis.secret = 1; return 6 * 7")).toEqual({ ok: true, value: "42" });
   expect(
     run("return [typeof secret, typeof fetch, typeof document, typeof localStorage, typeof process]"),
@@ -140,7 +136,7 @@ test("history keeps a full batch of escaped search queries without raising other
 
 test("the discovery prompt explains the protocol without revealing the example or catalog names", () => {
   const context = contextConfig.parse({
-    clock: true, context: true, discovery: true, javascript: true, files: true, charts: true, diffs: true,
+    context: true, discovery: true, javascript: true,
     meter: true, automatic: true, agent: true, threshold: 0.85, prompt: "",
   });
   const prompt = systemFor({ kind: "agent", context });
@@ -155,7 +151,7 @@ test("the discovery prompt explains the protocol without revealing the example o
 
 test("the tool meter follows successful loads in active history and current permissions", () => {
   const config = contextConfig.parse({
-    clock: true, context: true, discovery: true, javascript: true, files: true, charts: true, diffs: true,
+    context: true, discovery: true, javascript: true,
     meter: true, automatic: true, agent: true, threshold: 0.85, prompt: "",
   });
   const base = ["search_tools", "load_tools"];
@@ -167,15 +163,15 @@ test("the tool meter follows successful loads in active history and current perm
   const initial = loadedTools(config, []);
   const after = loadedTools(config, history);
   expect(initial.map((t) => t.def.name)).toEqual(base);
-  expect(after.map((t) => t.def.name)).toEqual([...base, "get_time", "run_javascript"]);
+  expect(after.map((t) => t.def.name)).toEqual([...base, "run_javascript"]);
   expect(toolTokens(after)).toBeGreaterThan(toolTokens(initial));
-  expect(loadedTools(config, [], [record])).toHaveLength(4);
+  expect(loadedTools(config, [], [record])).toHaveLength(3);
   expect(loadedTools(config, [], [{ ...record, error: true }])).toHaveLength(2);
   expect(loadedTools({ ...config, javascript: false }, history).map((t) => t.def.name)).toEqual([
-    ...base, "get_time",
+    ...base,
   ]);
   const names = toolCatalog(config).map((t) => t.def.name);
-  expect(names).toHaveLength(8);
+  expect(names).toHaveLength(3);
   expect(toolRecord.safeParse({ ...record, result: JSON.stringify({ loaded: names }) }).success).toBe(true);
   for (const name of ["load_tools", "search_tools", "unknown"])
     expect(toolRecord.safeParse({ ...record, result: JSON.stringify({ loaded: [name] }) }).success).toBe(false);

@@ -1,7 +1,6 @@
 import { For, Show, type JSX } from "solid-js";
 import {
   ArrowUpRight,
-  ChevronDown,
   Clock3,
   Monitor,
   Moon,
@@ -17,7 +16,7 @@ import {
 } from "lucide-solid";
 import { defaultCompaction, defaultSystem, maxPrompt } from "../models";
 import { dictationLanguages, transcriptionLanguage, type Settings } from "./playground";
-import { IconButton } from "./controls";
+import { IconButton, Picker } from "./controls";
 
 const sections = [
   { id: "general", label: "General", icon: SlidersHorizontal },
@@ -68,19 +67,8 @@ export function Preferences(p: {
           <h3>{p.title ?? active.label}</h3>
           <div class="section-select">
             <Icon />
-            <select
-              aria-label="Settings section"
-              onChange={(e) => p.select(sections[e.currentTarget.selectedIndex].id)}
-            >
-              <For each={sections}>
-                {(s) => (
-                  <option value={s.id} selected={s.id === active.id}>
-                    {s.label}
-                  </option>
-                )}
-              </For>
-            </select>
-            <ChevronDown size={14} />
+            <Picker label="Settings section" value={active.id} items={sections.map((s) => s.id)}
+              text={(id) => sections.find((s) => s.id === id)!.label} select={p.select} />
           </div>
           <IconButton title="Close settings" click={p.close}>
             <X />
@@ -158,23 +146,11 @@ export function General(p: {
           <small>For microphone recordings and audio files.</small>
         </div>
         <div class="type-picker">
-          <select
-            aria-label="Dictation language"
-            onChange={(e) => p.update({ language: dictationLanguages[e.currentTarget.selectedIndex] })}
-          >
-            <For each={dictationLanguages}>
-              {(value) => (
-                <option value={value} selected={p.prefs.language === value}>
-                  {value === "browser"
-                    ? "Browser · " + (browser ? names.of(browser) : "Auto")
-                    : value === "auto"
-                      ? "Auto-detect"
-                      : names.of(value)}
-                </option>
-              )}
-            </For>
-          </select>
-          <ChevronDown size={14} />
+          <Picker label="Dictation language" value={p.prefs.language} items={dictationLanguages}
+            text={(value) => value === "browser"
+              ? "Browser · " + (browser ? names.of(browser) : "Auto")
+              : value === "auto" ? "Auto-detect" : names.of(value) ?? value}
+            select={(language) => p.update({ language })} />
         </div>
       </div>
       <Show when={p.limit}>
@@ -367,19 +343,8 @@ export function ContextSettings(p: {
           <small>{p.direct ? "Connected profiles at this endpoint." : "Only demo models."}</small>
         </div>
         <div class="type-picker">
-          <select aria-label="Summary model" onChange={(e) => p.select(e.currentTarget.value)}>
-            <option value="" selected={!p.selected}>
-              Same as chat
-            </option>
-            <For each={p.models}>
-              {(m) => (
-                <option value={m.id} selected={p.selected === m.id}>
-                  {m.name}
-                </option>
-              )}
-            </For>
-          </select>
-          <ChevronDown size={14} />
+          <Picker label="Summary model" value={p.selected} items={["", ...p.models.map((m) => m.id)]}
+            text={(id) => p.models.find((m) => m.id === id)?.name ?? "Same as chat"} select={p.select} />
         </div>
       </div>
       <div class="setting-row">

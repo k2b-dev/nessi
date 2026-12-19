@@ -8,7 +8,8 @@ export const maxChars = 2000,
   maxOutputTokens = 4096,
   maxHistoryBytes = 224 * 1024,
   maxPairs = 60;
-export const demoCallsPerMinute = 10;
+export const maxAgentTurns = 50;
+export const demoCallsPerMinute = 60;
 export const quotaSchema = z.object({
   remainingMicros: z.int().nonnegative(),
   limitMicros: z.int().nonnegative(),
@@ -97,7 +98,7 @@ export const javascriptInput = z.strictObject({
     .regex(/^[^\u202a-\u202e\u2066-\u2069\u0000]+$/),
 });
 export const javascriptResult = z.discriminatedUnion("ok", [
-  z.strictObject({ ok: z.literal(true), value: z.string().max(4000) }),
+  z.strictObject({ ok: z.literal(true), value: z.string().max(4000), output: z.literal(true).optional() }),
   z.strictObject({ ok: z.literal(false), error: z.string().max(300) }),
 ]);
 export type JavascriptResult = z.infer<typeof javascriptResult>;
@@ -136,10 +137,12 @@ export const diffInput = z.strictObject({
   after: z.string().max(8000),
 });
 export const approvalMs = 90000;
+export const actionMs = approvalMs + 26000;
 export const runTimeout = (run: Run) =>
-  45000 + (run.kind === "agent" && run.context?.javascript ? approvalMs : 0);
+  run.kind === "agent" ? 300000 : 45000;
 
 const prompt = z.string().trim().min(1).max(maxChars);
+// Older sessions may contain tools that are no longer in the live catalog.
 const catalogName = z.enum([
   "get_time",
   "context",
@@ -188,14 +191,9 @@ export const toolRecord = z
   });
 export type ToolRecord = z.infer<typeof toolRecord>;
 export const contextConfig = z.strictObject({
-  clock: z.boolean(),
   javascript: z.boolean().optional(),
-  files: z.boolean().optional(),
-  charts: z.boolean().optional(),
-  diffs: z.boolean().optional(),
   context: z.boolean(),
   discovery: z.boolean(),
-  calculator: z.boolean().optional(),
   orders: z.boolean().optional(),
   meter: z.boolean(),
   automatic: z.boolean(),
@@ -228,7 +226,7 @@ export const requestFields = z.strictObject({
       z.strictObject({
         question: prompt,
         answer: z.string().max(maxHistoryBytes),
-        tools: z.array(toolRecord).max(16).optional(),
+        tools: z.array(toolRecord).max(maxAgentTurns * 4).optional(),
       }),
     )
     .max(maxPairs),
@@ -349,7 +347,6 @@ export function systemFor(run: Pick<Run, "kind" | "systemPrompt" | "compact" | "
         "Use load_tools to load the relevant matches together. Reuse tools that are already loaded.",
     );
   if (cfg?.javascript) instructions.push("Pass values from previous tool results into code as literals. Never retry denied code.");
-  if (cfg?.files) instructions.push("Files appear directly in chat. Do not invent download links.");
   return instructions.join("\n");
 }
 export function estimateTokens(text: string) {

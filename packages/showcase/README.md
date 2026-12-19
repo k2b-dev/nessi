@@ -108,7 +108,7 @@ an agent using a tool. If any call lacks both, the total is unavailable.
 
 ## Container
 
-The tag `playground-v4.0.0` builds `ghcr.io/k2b-dev/nessi-playground:4.0.0`
+The tag `playground-v4.1.0` builds `ghcr.io/k2b-dev/nessi-playground:4.1.0`
 for Linux on AMD64 and ARM64. Pin the image digest for deployment. The
 Playground and the npm package have separate release tags.
 
@@ -132,7 +132,7 @@ any nonstandard port. The server checks it against the browser's `Origin` and
 rejects mismatches with HTTP 403. For nginx, set `proxy_set_header Host $http_host;`.
 
 Forward both `/api/chat` and `/api/tool` to the same process. Disable response
-buffering for the chat stream and allow at least 145 seconds of idle time.
+buffering for the chat stream and allow at least 175 seconds of idle time.
 The browser must receive the approval request before the server can continue.
 
 ## Browser tools
@@ -140,7 +140,9 @@ The browser must receive the approval request before the server can continue.
 Run the default Agent prompt to check the UTC clock, calculate today's
 progress, plot the result, and download `day-progress.json`. Nessi pauses for a
 client tool request. The Playground asks for approval in the chat. Select
-**Show code** to review the JavaScript, then **Run once** or **Decline**.
+**Show code** to review the JavaScript. **Run once** approves just that script.
+**Allow for this run** also approves subsequent scripts for this request.
+A new message requires fresh approval. **Decline** blocks scripts for the rest of the run.
 Escape closes the code view or declines the request. **Stop** cancels the run.
 
 With on-demand loading enabled, start a new chat to see how the agent
@@ -149,20 +151,60 @@ with `{ "query": ["time", "javascript", "chart", "file"] }`, then use
 `load_tools` to load the tools it needs. It can reuse them in follow-up
 requests while the load result remains in the active history.
 
-| Tool | What happens in the browser |
-| --- | --- |
-| `run_javascript` | Runs a synchronous function body in QuickJS after approval. Return a JSON value. |
-| `create_file` | Shows the filename and a download button. Use any filename extension or leave it off. |
-| `plot_chart` | Plots up to 20 labeled values in the supplied order. Choose bar (default), pie or line. |
-| `diff_text` | Compares two texts line by line. Large edits show both versions in full. |
+The agent can use `run_javascript`, `context` and `sample_orders`. Open **Tools →
+JavaScript API reference** to see the functions available inside QuickJS.
 
-The browser loads QuickJS as WebAssembly in a new worker for each approved
-call. The code has no network, DOM, storage, or host bindings. The runtime
-limits memory to 8 MiB and execution to 750 ms. The browser terminates the
-worker after 4.5 seconds including startup. Code can contain up to 6,000
-characters and the JSON result up to 4,000. Files can contain 16,000
-characters and each side of a diff can contain 8,000. Review generated
-files before opening or running them.
+### Local data and JavaScript
+
+In Agent, drop a UTF-8 CSV, TSV, JSON, TXT, Markdown or Excel XLSX file onto
+the composer. The chat model gets file names, sizes, a preview of the first
+row of each table and worksheet names. Hover over a file chip, focus it or
+tap it to check for private data before sending. Long previews show counts
+instead. The chip moves to your message when you send it. The file stays
+available for follow-up questions until you remove it or reload the tab.
+You can remove generated and temporary files under **Tools**.
+
+Approved scripts can read the files in this chat. Successful changes take
+effect immediately. Results go straight to the model and may include file
+contents.
+
+For example, ask the agent to sum the amount column by country. It can
+compute the totals, draw a chart and prepare a download in one call.
+
+```js
+const totals = Object.create(null)
+for (const row of files.open("sales.csv").rows()) {
+  totals[row.country] = (totals[row.country] ?? 0) + Number(row.amount)
+}
+plot.bar("Revenue in EUR", totals)
+files.create("totals.json", JSON.stringify(totals))
+return totals
+```
+
+| API | Behavior |
+| --- | --- |
+| `files.list()`, `files.open(name)` | List file metadata or open one file by its exact name. |
+| `file.text()`, `file.json()` | Read UTF-8 text or parse JSON up to 2 MiB. |
+| `file.rows()` | Iterate CSV, TSV or the first worksheet by column name. CSV values are strings. |
+| `file.sheets()`, `file.rows({ sheet: "Sales" })` | List sheets or read one by name. Excel cells use stored values, including cached formula results and numeric date serials. |
+| `files.create(name, text)` | Save UTF-8 text and attach a download. Use a unique name without a path. |
+| `files.create(name, text, { temporary: true })` | Save a scratch file without a download card. Reopen it from this or a later script. |
+| `files.delete(name)` | Remove a generated file and its download. Uploads are read-only. |
+| `plot.bar(title, data)`, `plot.pie(title, data)`, `plot.line(title, data)` | Pass up to 20 label and number pairs as an object. |
+| `diff(before, after)` | Compare strings of up to 8,000 characters each. |
+| `Date`, `Math` | Use standard JavaScript for time and calculations. |
+
+The browser streams CSV in chunks. Each chat can hold 12 files totaling
+128 MiB, including up to 24 MiB of XLSX (96 MiB of unpacked workbook data
+per file) and 8 MiB of generated text (2 MiB per file). Local files and
+output cards disappear on reload or chat deletion. Download anything you
+want to keep and review it before opening it.
+
+Each approved script runs in a fresh QuickJS worker without access to the
+network, page, browser storage or other files. The JavaScript heap is
+limited to 24 MiB. Scripts get 1.5 seconds, or 20 seconds with local files.
+The worker stops after 4.5 or 24 seconds respectively, including startup.
+Code can contain up to 6,000 characters and JSON results up to 4,000.
 
 The model receives the result or a failure message. Declining a request
 blocks further scripts in that run. With a direct connection, the browser
@@ -212,19 +254,20 @@ unless you choose another demo model or a connected browser profile at the
 same endpoint. A direct chat never sends a summary to the demo server.
 Use **Settings → Prompts** for extra summary instructions.
 
-To test discovery, ask the agent to find and load the calculator, then
+To test discovery, ask the agent to load JavaScript and
 multiply 141 by 47. For a larger result, ask for the sample orders and inspect
 the tool output. Set the threshold to 10% and Keep recent to 5% to test automatic summaries
 in a short demo chat. The ring estimates input tokens, and the library
 independently estimates the active provider request before each turn.
 
 Drop images and documents onto the composer or select them with **+**.
-You can attach up to three files of 8 MB each. The browser extracts
-text from PDF, TXT, Markdown, CSV, and JSON files, up to 8,000 characters
-in total. Scanned PDFs need text recognition first. For models with image
+Agent uses the local workspace above for text and tabular data. You can
+also send up to three PDFs and images of 8 MB each. Generate accepts TXT,
+Markdown, CSV, and JSON as direct attachments too. Extracted text and
+file metadata share an 8,000-character limit. Scanned PDFs need text recognition first. For models with image
 input, the browser resizes PNG, JPEG, and WebP files to at most 1,280 pixels
 on the longest side and encodes them as JPEG. The combined image payload
-is limited to 700,000 base64 characters. Files go with the current request
+is limited to 700,000 base64 characters. Direct attachments go with the current request
 only. A saved session includes filenames and any content the model repeats.
 
 ## Dictation
@@ -288,7 +331,7 @@ the smaller of the remaining network and shared budgets. Both reset at
 00:00 UTC. A positive balance may still be too small to reserve a call.
 The quota endpoint returns `remainingMicros` and `limitMicros` in micro-euros.
 
-Each network can make ten model calls per rolling minute. A tool runs
+Each network can make 60 model calls per rolling minute. A tool runs
 without using a call. Asking the model to process its result uses one.
 Two requests per network and six in total can run concurrently.
 One JavaScript approval per network and three in total can wait at a time.
@@ -314,11 +357,10 @@ configured and actual rates can push a call above its reservation.
 The server checks the same context estimate as the browser before reserving
 quota. Tokenization varies by model, so a gateway can still reject an estimate.
 
-The demo allows 45 seconds per request, or 135 seconds for agents with
-JavaScript enabled. Approval expires after 90 seconds or when the request
-ends. Agent allows three turns, or ten with discovery or browser tools
-enabled. Summary calls share the same budget. On the last call allowed by
-the minute or daily limits, the agent skips optional summaries and asks for a final
-answer without tools. Concurrent requests can still exhaust shared limits.
+Agent requests can run for up to five minutes and 50 model turns. Other
+requests have a 45-second timeout. Each approval expires after 90 seconds
+or when the request ends. Summary calls share the same budget.
+The agent reserves the last turn for an answer without tools. When the
+minute or daily limit leaves just one call, it also skips optional summaries. Concurrent requests can still exhaust shared limits.
 Text generation allows up to 4,096 output tokens per call. Summaries use at most
 1,024. Set a lower per-model limit with `limits.output`.

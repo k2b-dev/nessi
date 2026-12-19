@@ -15,19 +15,28 @@ import { execute } from "../execute";
 
 export type Turn = {
   request: Pick<Run, "kind" | "model" | "prompt" | "maxTokens" | "instruction" | "criteria">;
-  files?: { name: string; image: boolean }[];
+  files?: { name: string; image: boolean; localId?: string }[];
   model: Model;
   text: string;
   done?: Stats;
   error?: string;
   tool?: string;
   tools?: ToolRecord[];
+  // Length of the accumulated answer when each tool result arrived. UI only.
+  toolOffsets?: number[];
   // Number of completed tools at each summary, or a manual action after the reply.
   compactions?: (number | "manual")[];
   scores?: Extract<Chunk, { type: "decision" }>["scores"];
 };
 export type Summary = { text: string; through: number; summarizedRefs?: string[]; info?: Stats["compaction"] };
 export type Session = { id: string; updated: number; connection?: string; turns: Turn[]; summary?: Summary };
+
+// Keep a single answer for copy, search and model history. Older chats have no offsets.
+export function answerPart(turn: Turn, position: number) {
+  const start = turn.toolOffsets?.[position - 1] ?? 0;
+  const end = position === (turn.tools?.length ?? 0) ? turn.text.length : turn.toolOffsets?.[position] ?? 0;
+  return turn.text.slice(start, end);
+}
 
 export function conversation(turns: Turn[], summary?: Summary, direct = false, prompt = "") {
   // An output limit ends a valid turn. Keep its text so the model can continue it.

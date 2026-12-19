@@ -20,6 +20,7 @@ import {
   javascriptResult,
   summaryLimit,
   maxSummaryChars,
+  maxAgentTurns,
   toolRecord,
   limitsFor,
   type Stats,
@@ -183,10 +184,11 @@ export async function* execute(
       const main = modelInfo ? { ...provider, contextWindow: limitsFor(modelInfo).window } : provider;
       const catalog = kind === "agent" ? toolCatalog(cfg, access.javascript) : [];
       const tools = kind === "agent" && cfg?.discovery ? toolDiscovery(catalog) : catalog;
+      let turns = 0;
       const context = {
         compaction,
         keepRecentRatio: cfg?.keepRecentRatio,
-        maxToolResultChars: cfg?.context ? 1200 : undefined,
+        maxToolResultChars: cfg?.context ? 2400 : undefined,
       };
       const stream = run.compact
         ? compact({ store, provider: main, context, signal })
@@ -195,8 +197,9 @@ export async function* execute(
               ...options,
               provider: main,
               store,
-              tools,
-              maxTurns: cfg?.discovery || cfg?.javascript || cfg?.files || cfg?.charts || cfg?.diffs ? 10 : 3,
+              // Leave the last step for a final answer, including on direct connections.
+              tools: () => turns < maxAgentTurns - 1 ? tools : [],
+              maxTurns: maxAgentTurns,
               context: {
                 ...context,
                 meter: cfg?.meter,
@@ -228,6 +231,7 @@ export async function* execute(
         }
         if (event.type === "block_start" && event.kind === "text") blocks.add(event.blockId);
         if (event.type === "turn_start") {
+          turns++;
           separateTurn = visible;
           truncated = false;
         }
@@ -260,8 +264,10 @@ export async function* execute(
               (event.name === "run_javascript" && !javascriptResult.safeParse(event.result).data?.ok),
           });
           if (record.success) {
-            if (!record.data.error && ["plot_chart", "create_file", "diff_text"].includes(record.data.name))
-              hasArtifact = true;
+            if (event.name === "run_javascript") {
+              const result = javascriptResult.safeParse(event.result).data;
+              if (result?.ok && result.output) hasArtifact = true;
+            }
             yield { type: "tool", tool: record.data };
           }
         }

@@ -13,15 +13,19 @@
     "@k2b/nessi": "workspace:*",
     "@k2b/ui": "0.73.1",
     "diff": "9.0.0",
+    "fflate": "0.8.4",
     "ipaddr.js": "^2.2.0",
     "lucide-solid": "^1.91.0",
+    "papaparse": "5.7.2",
     "pdfjs-dist": "6.5.438",
     "quickjs-emscripten-core": "0.32.0",
+    "saxes": "6.0.0",
     "shiki": "4.6.1",
     "solid-js": "^1.9.10",
     "zod": "^4.3.0"
   },
   "devDependencies": {
+    "@types/papaparse": "5.5.3",
     "typescript": "7.0.2",
     "vite": "^7.3.8",
     "vite-plugin-solid": "^2.11.17"

@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { approvalMs, javascriptResult, type Chunk, type JavascriptResult } from "../models";
+import { actionMs, javascriptResult, type Chunk, type JavascriptResult } from "../models";
 
 const reply = z.strictObject({ id: z.uuid(), result: javascriptResult });
 const pending = new Map<string, { address: string; finish: (value: JavascriptResult) => void }>();
@@ -15,7 +15,7 @@ export function askBrowser(address: string, signal: AbortSignal, send: (event: C
     });
   const id = crypto.randomUUID();
   return new Promise<JavascriptResult>((resolve, reject) => {
-    const timer = setTimeout(() => finish({ ok: false, error: "Approval expired." }), approvalMs + 6000);
+    const timer = setTimeout(() => finish({ ok: false, error: "Approval expired." }), actionMs);
     function dispose() {
       pending.delete(id);
       signal.removeEventListener("abort", cancel);

@@ -79,7 +79,7 @@ export function demo(kind: Kind) {
         criteria: "Low, Medium, High",
       };
     case "agent":
-      fields.prompt = "Get the current time, then use JavaScript to calculate how much of today has passed and how many seconds remain until midnight UTC. Show the result in a chart and save it as a downloadable day-progress.json file.";
+      fields.prompt = "In one JavaScript run, calculate how much of today has passed and how many seconds remain until midnight UTC. Show a pie chart and save a downloadable day-progress.json file.";
       break;
   }
   return fields;
@@ -123,11 +123,12 @@ const stored = z.object({
           instruction: true,
           criteria: true,
         }),
-        files: z.array(z.object({ name: z.string(), image: z.boolean() })).optional(),
+        files: z.array(z.object({ name: z.string(), image: z.boolean(), localId: z.string().optional() })).optional(),
         model,
         text: z.string(),
         tool: z.string().optional(),
         tools: z.array(toolRecord).optional(),
+        toolOffsets: z.array(z.int().nonnegative()).optional(),
         compactions: z.array(z.union([z.int().nonnegative(), z.literal("manual")])).optional(),
         error: z.string().optional(),
         done: stats.optional(),
@@ -162,14 +163,9 @@ export function transcriptionLanguage(preference: (typeof dictationLanguages)[nu
 }
 export const prefs = z.object({
   language: z.enum(dictationLanguages).default("browser"),
-  clock: z.boolean().default(true),
   javascript: z.boolean().default(true),
-  files: z.boolean().default(true),
-  charts: z.boolean().default(true),
-  diffs: z.boolean().default(true),
   contextTools: z.boolean().default(true),
   discovery: z.boolean().default(true),
-  calculator: z.boolean().optional(),
   orders: z.boolean().optional(),
   runtimeMeter: z.boolean().default(true),
   automatic: z.boolean().default(true),
@@ -183,7 +179,6 @@ export const prefs = z.object({
   spent: z.number().nonnegative(),
 }).transform((p) => ({
   ...p,
-  calculator: p.calculator ?? p.discovery,
   orders: p.orders ?? p.discovery,
 }));
 export function load(read = (key: string) => localStorage.getItem("nessi." + key)) {
