@@ -2,6 +2,7 @@ import { chatProvider } from "../execute";
 import { costReader } from "../pricing";
 import { createSignal, onCleanup, onMount } from "solid-js";
 import { createStore } from "solid-js/store";
+import type { LocalFile, Output } from "./local-files";
 import { sandbox } from "./sandbox";
 import {
   approvalMs,
@@ -17,6 +18,8 @@ import {
 import { AnswerError, acceptedSummary, readAnswer, type Summary, type Turn, type Session } from "./stream";
 
 import { load, type Connection, type Settings } from "./playground";
+
+export type ApprovalChoice = "once" | "run" | "decline";
 
 export function workspace() {
   const saved = load();
@@ -58,7 +61,20 @@ export function workspace() {
   );
   const [running, setRunning] = createSignal<AbortController>();
 
-  const [approval, setApproval] = createSignal<{ code: string; decide: (approved: boolean) => void }>();
+  // Private to this tab. Neither files nor local output are part of Session or Run.
+  type Desk = { files: LocalFile[]; outputs: Map<number, Output[][]> };
+  const desks = new Map<string, Desk>();
+  const [desk, showDesk] = createSignal<Desk>({ files: [], outputs: new Map() });
+  function updateDesk(files: LocalFile[], outputs = desk().outputs) {
+    const next = { files, outputs };
+    desks.set(current.id, next);
+    showDesk(next);
+  }
+  const [processing, setProcessing] = createSignal(false);
+  const [approval, setApproval] = createSignal<{
+    code: string;
+    decide: (choice: ApprovalChoice) => void;
+  }>();
   const [summarizing, setSummarizing] = createSignal(false);
   const [left, setLeft] = createSignal<Quota>();
   let quotaVersion = 0;
@@ -123,6 +139,8 @@ export function workspace() {
   const stop = () => running()?.abort();
   function start(item?: Session) {
     if (running()) return;
+    if (!current.local || !current.turns.length) desks.delete(current.id);
+    showDesk((item && desks.get(item.id)) || { files: [], outputs: new Map() });
     setCurrent({
       id: item?.id ?? crypto.randomUUID(),
       turns: item ? [...item.turns] : [],
@@ -131,6 +149,7 @@ export function workspace() {
     });
   }
   function remove(id: string) {
+    desks.delete(id);
     setHistory((list) => list.filter((s) => s.id !== id));
     write("history", history());
     if (id === current.id) start();
@@ -145,6 +164,8 @@ export function workspace() {
       turns: [...current.turns],
     };
     setHistory((list) => [snapshot, ...list.filter((s) => s.id !== current.id)].slice(0, 30));
+    for (const id of desks.keys())
+      if (!history().some((s) => s.id === id)) desks.delete(id);
     write("history", history());
   }
   function budgetError(model: Model, audio = false) {
@@ -192,29 +213,44 @@ export function workspace() {
     setRunning(controller);
     let stats: Stats | undefined;
     let blocked: string | undefined;
-    let declined = false;
+    // A grant belongs to this invocation only, even when reusing the same chat.
+    let permission: ApprovalChoice = "once";
     async function javascript(code: string): Promise<JavascriptResult> {
       signal.throwIfAborted();
-      if (declined) return { ok: false, error: "JavaScript was declined for this run." };
-      const approved = await new Promise<boolean>((resolve) => {
-        const cancel = () => decide(false);
-        const timer = setTimeout(cancel, approvalMs);
-        function decide(value: boolean) {
-          if (approval()?.decide !== decide) return;
-          clearTimeout(timer);
-          signal.removeEventListener("abort", cancel);
-          setApproval(undefined);
-          resolve(value);
-        }
-        signal.addEventListener("abort", cancel, { once: true });
-        setApproval({ code, decide });
-      });
-      signal.throwIfAborted();
-      if (!approved) {
-        declined = true;
-        return { ok: false, error: "Approval declined or expired. Do not retry." };
+      if (permission === "once") {
+        permission = await new Promise<ApprovalChoice>((resolve) => {
+          const cancel = () => decide("decline");
+          const timer = setTimeout(cancel, approvalMs);
+          function decide(choice: ApprovalChoice) {
+            if (approval()?.decide !== decide) return;
+            clearTimeout(timer);
+            signal.removeEventListener("abort", cancel);
+            setApproval(undefined);
+            resolve(choice);
+          }
+          signal.addEventListener("abort", cancel, { once: true });
+          setApproval({ code, decide });
+        });
+        signal.throwIfAborted();
       }
-      return sandbox(code, signal);
+      if (permission === "decline") return { ok: false, error: "Approval declined or expired. Do not retry." };
+      setProcessing(true);
+      const execution = await sandbox({ code, files: desk().files }, signal)
+        .catch(() => undefined)
+        .finally(() => setProcessing(false));
+      signal.throwIfAborted();
+      if (!execution) return { ok: false, error: "Local processing failed or timed out. Try a smaller file." };
+      const { result, files: next, outputs } = execution;
+      if (result.ok) {
+        const all = new Map(desk().outputs);
+        // Browser actions run serially, immediately before their tool result is streamed.
+        const position = current.turns[index].tools?.length ?? 0;
+        const byTool = [...(all.get(index) ?? [])];
+        byTool[position] = [...(byTool[position] ?? []), ...outputs];
+        all.set(index, byTool);
+        updateDesk(next, all);
+      }
+      return result;
     }
     const direct = route && {
       ...route,
@@ -235,7 +271,10 @@ export function workspace() {
         signal.throwIfAborted();
         switch (chunk.type) {
           case "tool":
-            setCurrent("turns", index, "tools", (tools) => [...(tools ?? []), chunk.tool]);
+            setCurrent("turns", index, (turn) => ({
+              tools: [...(turn.tools ?? []), chunk.tool],
+              toolOffsets: [...(turn.toolOffsets ?? []), turn.text.length],
+            }));
             break;
           case "compacting":
             setSummarizing(chunk.active);
@@ -321,6 +360,9 @@ export function workspace() {
   return {
     settings,
     approval,
+    processing,
+    desk,
+    updateDesk,
     summarizing,
     restoreHistory(connection?: string) {
       if (running()) return;

@@ -1,33 +1,15 @@
 import { defineTool, memoryStore, toolToSpec, type Tool } from "@k2b/nessi";
-import { getTime, context, toolDiscovery } from "@k2b/nessi/tools";
+import { context, toolDiscovery } from "@k2b/nessi/tools";
 import { z } from "zod";
 import {
   estimateTokens,
   javascriptInput,
   javascriptResult,
-  chartInput,
-  diffInput,
-  fileInput,
   type Run,
   type Pair,
   type ToolRecord,
   type Access,
 } from "./models";
-
-const calculate = defineTool({
-  name: "calculate",
-  description: "Calculator for addition, subtraction, multiplication and division.",
-  replay: "safe",
-  inputSchema: z.object({
-    operation: z.enum(["add", "subtract", "multiply", "divide"]),
-    a: z.number(),
-    b: z.number(),
-  }),
-}).server(async ({ a, b, operation }) => {
-  const result = { add: a + b, subtract: a - b, multiply: a * b, divide: a / b }[operation];
-  if (!Number.isFinite(result)) throw Error("No finite result");
-  return { result };
-});
 
 const orders = defineTool({
   name: "sample_orders",
@@ -42,31 +24,21 @@ const orders = defineTool({
   })),
 );
 
-const file = defineTool({
-  name: "create_file",
-  description: "Attach a downloadable UTF-8 file. Supply a filename and the full text.",
-  inputSchema: fileInput,
-}).server(async ({ name }) => ({ attached: name }));
-
-const chart = defineTool({
-  name: "plot_chart",
-  description:
-    "Visualize data as a bar (default), pie (nonnegative, positive total) or line chart (2+ points). " +
-    "Pass values in display order in bars. Include units in the title.",
-  inputSchema: chartInput,
-}).server(async ({ title }) => ({ displayed: title }));
-
-const diff = defineTool({
-  name: "diff_text",
-  description: "Show changes between two versions of text or code in the chat.",
-  inputSchema: diffInput,
-}).server(async () => ({ displayed: true }));
+export const javascriptAPI = [
+  "Date and Math for time and calculations.",
+  "files.list() returns metadata. files.open(name) gives text(), json(), sheets(), rows({sheet}) or rows().",
+  "Iterate CSV or Excel XLSX with for (const row of file.rows()) using column names. CSV values are strings.",
+  "files.create(name, text) attaches a download. Add {temporary:true} as third argument for scratch files.",
+  "Reopen files by name across runs. files.delete(name) removes generated files only. Names must be unique.",
+  "plot.bar(title, data), plot.pie(title, data), plot.line(title, data) take an object of up to 20 label:number pairs.",
+  "diff(before, after) compares two strings. Outputs appear in chat. Never invent download links.",
+];
 
 function scriptTool(javascript: Access["javascript"]) {
   return defineTool({
     name: "run_javascript",
     description:
-      "Run synchronous JavaScript in a browser sandbox after approval. Supply a function body with an explicit return of a small JSON value. No console, network, DOM or files.",
+      "Run synchronous JavaScript in a browser sandbox after approval. Use one function body ending with an explicit return statement, e.g. return {total}. No network, DOM or imports. Create charts, calculate, read and write local files. " + javascriptAPI.join(" "),
     inputSchema: javascriptInput,
     outputSchema: javascriptResult,
   }).client(({ code }) => {
@@ -77,14 +49,9 @@ function scriptTool(javascript: Access["javascript"]) {
 
 export function toolCatalog(config?: Run["context"], javascript?: Access["javascript"]): Tool[] {
   return [
-    ...(config?.clock !== false ? [getTime()] : []),
     ...(config?.javascript ? [scriptTool(javascript)] : []),
-    ...(config?.files ? [file] : []),
-    ...(config?.charts ? [chart] : []),
-    ...(config?.diffs ? [diff] : []),
     ...(config?.context ? [context({ compact: config.agent })] : []),
-    ...((config?.calculator ?? config?.discovery) ? [calculate] : []),
-    ...((config?.orders ?? config?.discovery) ? [orders] : []),
+    ...((config?.orders ?? config?.discovery ?? true) ? [orders] : []),
   ];
 }
 

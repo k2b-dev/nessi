@@ -41,7 +41,7 @@ const server = Bun.serve({
           { remainingMicros: limits.remaining(network(ip)), limitMicros: limits.networkBudget },
           { headers: { "Cache-Control": "no-store" } },
         );
-      server.timeout(req, 145);
+      server.timeout(req, 175);
       return chat(req, network(ip), limits, provider);
     }
     const asset = files.get(path === "/" ? "/index.html" : path);

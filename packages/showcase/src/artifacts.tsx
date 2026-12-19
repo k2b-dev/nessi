@@ -1,3 +1,4 @@
+import type { ApprovalChoice } from "./session";
 import { createSignal, For, onCleanup, Show } from "solid-js";
 import {
   ChartColumn,
@@ -10,9 +11,14 @@ import {
   ShieldCheck,
 } from "lucide-solid";
 import { diffLines } from "diff";
+import type { LocalFile, Output } from "./local-files";
 import { chartInput, diffInput, fileInput, type Chart, type ToolRecord } from "../models";
 
-export function Approval(p: { code: string; decide: (approved: boolean) => void }) {
+export function Approval(p: {
+  code: string;
+  names: string[];
+  decide: (choice: ApprovalChoice) => void;
+}) {
   const [expanded, setExpanded] = createSignal(false);
   function escape(event: KeyboardEvent) {
     if (
@@ -23,19 +29,24 @@ export function Approval(p: { code: string; decide: (approved: boolean) => void 
     )
       return;
     if (expanded()) setExpanded(false);
-    else p.decide(false);
+    else p.decide("decline");
   }
   window.addEventListener("keydown", escape);
   onCleanup(() => window.removeEventListener("keydown", escape));
   return (
     <section class="artifact approval" aria-labelledby="approval-heading">
       <strong id="approval-heading" role="status">
-        <ShieldCheck /> Allow JavaScript to run?
+        <ShieldCheck />{" "}
+        Allow JavaScript to run?
       </strong>
       <p>
-        Nessi asks for approval because the agent wants to run code. It runs once in a browser sandbox
-        without access to your files, browser storage or the network. The model receives the result.
+        Nessi runs code in an isolated browser sandbox without network or page access.
+        It can read this chat’s files and create or delete generated files.
+        Results go straight to the model and may include file contents.
       </p>
+      <Show when={p.names.length}>
+        <p><bdi>{p.names.join(" · ")}</bdi></p>
+      </Show>
       <pre id="approval-code" dir="ltr" tabindex="0" hidden={!expanded()}>
         {p.code}
       </pre>
@@ -48,18 +59,21 @@ export function Approval(p: { code: string; decide: (approved: boolean) => void 
         >
           <CodeXml /> {expanded() ? "Hide code" : "Show code"}
         </button>
-        <button class="outline" onClick={() => p.decide(false)}>
+        <button class="outline" onClick={() => p.decide("decline")}>
           Decline
         </button>
-        <button class="primary" onClick={() => p.decide(true)}>
+        <button class="primary" onClick={() => p.decide("once")}>
           Run once
+        </button>
+        <button class="outline" onClick={() => p.decide("run")}>
+          Allow for this run
         </button>
       </div>
     </section>
   );
 }
 
-function download(name: string, text: string) {
+function download(name: string, text: string | File) {
   const link = document.createElement("a");
   link.href = URL.createObjectURL(new Blob([text], { type: "application/octet-stream" }));
   link.download = name;
@@ -74,16 +88,7 @@ export function Artifact(p: { tool: ToolRecord }) {
     const file = fileInput.safeParse(JSON.parse(args));
     if (!file.success) return null;
     const { name, content } = file.data;
-    return (
-      <section class="artifact attachment">
-        <FileText />
-        <bdi title={name}>{name}</bdi>
-        <button aria-label={"Download " + name} onClick={() => download(name, content)}>
-          <Download />
-          <span>Download</span>
-        </button>
-      </section>
-    );
+    return <DownloadCard name={name} content={content} />;
   }
   if (name === "plot_chart") {
     const chart = chartInput.safeParse(JSON.parse(args));
@@ -93,33 +98,74 @@ export function Artifact(p: { tool: ToolRecord }) {
     const diff = diffInput.safeParse(JSON.parse(args));
     if (!diff.success) return null;
     const { before, after } = diff.data;
-    const changes = diffLines(before, after, { maxEditLength: 300 }) ?? [
-      { value: before, removed: true, added: false },
-      { value: after, added: true, removed: false },
-    ];
-    return (
-      <section class="artifact comparison">
-        <strong>
-          <GitCompare />
-          {before === after ? "No changes" : "Text changes"}
-        </strong>
-        <pre>
-          <For each={changes}>
-            {(change) => (
-              <span classList={{ added: change.added, removed: change.removed }}>
-                {change.value
-                  .replace(/\n$/, "")
-                  .split("\n")
-                  .map((line) => (change.added ? "+ " : change.removed ? "− " : "  ") + line)
-                  .join("\n")}
-              </span>
-            )}
-          </For>
-        </pre>
-      </section>
-    );
+    return <Comparison before={before} after={after} />;
   }
   return null;
+}
+
+export function LocalOutput(p: { item: Output; files: LocalFile[] }) {
+  const item = p.item;
+  if (item.kind === "chart") return <Plot {...item.chart} />;
+  if (item.kind === "diff") return <Comparison before={item.before} after={item.after} />;
+  if (item.kind === "deleted")
+    return (
+      <small>
+        Deleted <bdi>{item.name}</bdi>
+      </small>
+    );
+  return (
+    <Show
+      when={p.files.find((f) => f.id === item.id)}
+      fallback={
+        <small>
+          <bdi>{item.name}</bdi> removed
+        </small>
+      }
+    >
+      {(f) => <DownloadCard name={item.name} content={f().file} />}
+    </Show>
+  );
+}
+
+function DownloadCard({ name, content }: { name: string; content: string | File }) {
+  return (
+    <section class="artifact attachment">
+      <FileText />
+      <bdi title={name}>{name}</bdi>
+      <button aria-label={"Download " + name} onClick={() => download(name, content)}>
+        <Download />
+        <span>Download</span>
+      </button>
+    </section>
+  );
+}
+
+function Comparison({ before, after }: { before: string; after: string }) {
+  const changes = diffLines(before, after, { maxEditLength: 300 }) ?? [
+    { value: before, removed: true, added: false },
+    { value: after, added: true, removed: false },
+  ];
+  return (
+    <section class="artifact comparison">
+      <strong>
+        <GitCompare />
+        {before === after ? "No changes" : "Text changes"}
+      </strong>
+      <pre>
+        <For each={changes}>
+          {(change) => (
+            <span classList={{ added: change.added, removed: change.removed }}>
+              {change.value
+                .replace(/\n$/, "")
+                .split("\n")
+                .map((line) => (change.added ? "+ " : change.removed ? "− " : "  ") + line)
+                .join("\n")}
+            </span>
+          )}
+        </For>
+      </pre>
+    </section>
+  );
 }
 
 const number = (value: number) => value.toLocaleString("en-US", { maximumSignificantDigits: 10 });

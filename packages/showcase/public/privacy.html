@@ -74,9 +74,12 @@
 
       <h2>Browser tools</h2>
       <p>
-        The agent may propose JavaScript. You can review it and choose whether to run it once
-        in an isolated browser sandbox. It has no access to the page, browser storage, files,
-        or network. The selected model receives the result, error, or approval decision.
+        Review the proposed JavaScript and choose <strong>Run once</strong> for that script or
+        <strong>Allow for this run</strong> for all scripts until this request ends. Each script runs
+        in an isolated browser sandbox. It can read local files in this chat and create or delete
+        generated files. It cannot change your originals or access other files, the page, browser
+        storage or the network. The selected model automatically receives results, errors or a refusal.
+        Results can include file contents. A new message always requires a fresh approval for JavaScript.
         For the shared demo, the reply passes through our server using a temporary request ID.
         With your own provider, it goes directly to that provider.
       </p>
@@ -88,9 +91,14 @@
 
       <h2>Files and dictation</h2>
       <p>
-        Your browser extracts document text and resizes images locally. When you submit a prompt, the request
-        includes the extracted text with document names and any attached images. The original documents
-        stay on your device.
+        In Agent, CSV, TSV, XLSX, JSON, TXT and Markdown files stay in the tab until you remove
+        them, delete the chat or reload. Each message with JavaScript enabled shares file names, sizes,
+        worksheet names and a preview of the first row of uploaded tables. That row could contain private
+        data. Hover over the file name, focus it or tap it to check the shared details before sending.
+      </p>
+      <p>
+        PDFs and images, and text files attached in Generate, follow a different path. The browser
+        sends extracted text, document names and resized images with your message.
       </p>
       <p>
         Dictation has its own provider setting. Check it even if you use a personal chat provider.

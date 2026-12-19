@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { catalog } from "./fixtures";
 import { restoreStore } from "../agent";
 const models = catalog.chat;
-import { conversation, decodeAnswer, type Turn } from "../src/stream";
+import { answerPart, conversation, decodeAnswer, type Turn } from "../src/stream";
 
 const done = { type: "done", truncated: false, elapsedMs: 42 } as const;
 
@@ -192,14 +192,9 @@ test("legacy preferences keep history and budget and drop the discontinued block
     local: false,
     theme: "system",
     language: "browser",
-    clock: true,
     javascript: true,
-    files: true,
-    charts: true,
-    diffs: true,
     contextTools: true,
     discovery: true,
-    calculator: true,
     orders: true,
     runtimeMeter: true,
     automatic: true,
@@ -208,7 +203,6 @@ test("legacy preferences keep history and budget and drop the discontinued block
     keepRecentRatio: 0.2,
   });
   const legacy = prefs.parse({ local: false, budget: null, month: "", spent: 0, discovery: false });
-  expect(legacy.calculator).toBe(false);
   expect(legacy.orders).toBe(false);
   const optedOut = { ...saved, automatic: false, agentCompact: false };
   expect(prefs.parse(optedOut)).toEqual(optedOut);
@@ -268,10 +262,10 @@ test("dictation uses the browser language unless explicitly overridden", () => {
   expect(transcriptionLanguage("auto", "de-DE")).toBeUndefined();
   expect(transcriptionLanguage("browser", "invalid")).toBeUndefined();
 });
-test("the clock preference survives reloads", () => {
+test("the JavaScript preference survives reloads", () => {
   expect(
-    prefs.parse({ month: "", spent: 0, budget: null, local: true, clock: false, language: "de" }),
-  ).toMatchObject({ clock: false, language: "de" });
+    prefs.parse({ month: "", spent: 0, budget: null, local: true, javascript: false, language: "de" }),
+  ).toMatchObject({ javascript: false, language: "de" });
 });
 
 import { readAnswer } from "../src/stream";
@@ -328,6 +322,30 @@ test("reject malformed stream events before they reach a saved conversation", as
 });
 
 import { load } from "../src/playground";
+test("assistant text stays between failed and retried tools after reload without changing the model history", () => {
+  const before = "Checking 🌊";
+  const retry = "\n\nRefining the grouping.";
+  const final = "\n\nDone.";
+  const turn: Turn = {
+    request: { ...demo("agent"), kind: "agent", model: models[0].id, maxTokens: 100 },
+    model: models[0],
+    text: before + retry + final,
+    tools: ["first", "failed", "retry"].map((ref) => ({
+      name: "run_javascript", ref, args: "{}", result: "{}", hidden: false, error: ref === "failed",
+    })),
+    toolOffsets: [before.length, before.length, before.length + retry.length],
+    done,
+  };
+  const saved = JSON.stringify([{ id: "session", updated: 123, turns: [turn] }]);
+  const { turns } = load((k) => (k === "history" ? saved : null)).history[0];
+  const parts = (t: Turn) => [0, 1, 2, 3].map((i) => answerPart(t, i));
+  expect(parts(turns[0])).toEqual([before, "", retry, final]);
+  expect(parts({ ...turn, toolOffsets: undefined })).toEqual(["", "", "", turn.text]);
+  expect(conversation(turns).history).toEqual([
+    { question: turn.request.prompt, answer: turn.text, tools: turn.tools },
+  ]);
+});
+
 test("compaction markers survive reload and stay out of the model history", () => {
   const turn = {
     request: { ...demo("agent"), kind: "agent", model: models[0].id, maxTokens: 100 },

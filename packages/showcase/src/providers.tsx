@@ -1,7 +1,6 @@
 import { mapping } from "../pricing";
 import { createSignal, For, onCleanup, Show } from "solid-js";
 import {
-  ChevronDown,
   Plug2,
   Check,
   LockKeyhole,
@@ -18,7 +17,7 @@ import {
 } from "lucide-solid";
 import { demoCallsPerMinute, type Quota, type Catalog, type Model } from "../models";
 import { connection, type Connection, type Settings } from "./playground";
-import { euro, Note, Row } from "./controls";
+import { Disclosure, euro, Note, Row } from "./controls";
 
 export const protocols = {
   audio: "Transcription",
@@ -55,10 +54,6 @@ export function AddProvider(p: {
     { name: "tools", label: "Tool calls", icon: Wrench },
     { name: "json", label: "Structured JSON", icon: Braces },
   ] as const;
-  function showOptions(e: Event & { currentTarget: HTMLDetailsElement }) {
-    const section = e.currentTarget;
-    if (section.open) section.scrollIntoView({ block: "nearest" });
-  }
   const hints = {
     chat: "OpenAI-compatible chat completions",
     decision: "System One · Choice, Yes / No and Score",
@@ -262,12 +257,10 @@ export function AddProvider(p: {
             <input class="switch" type="checkbox" name="remember" role="switch" checked={p.remember} />
           </label>
           <Show when={!audio()}>
-            <details class="model-options" onToggle={showOptions}>
-              <summary>
+            <Disclosure class="model-options" reveal label={<>
                 <SlidersHorizontal aria-hidden="true" />
                 {chat() ? "Limits & capabilities" : "Context limit"}
-                <ChevronDown aria-hidden="true" />
-              </summary>
+              </>}>
               <div class="config-grid">
                 <label>
                   Context window
@@ -319,14 +312,12 @@ export function AddProvider(p: {
                   </For>
                 </div>
               </Show>
-            </details>
+            </Disclosure>
           </Show>
-          <details class="pricing" onToggle={showOptions}>
-            <summary>
+          <Disclosure class="pricing" reveal label={<>
               <Coins aria-hidden="true" />
               Pricing <small>Optional</small>
-              <ChevronDown aria-hidden="true" />
-            </summary>
+            </>}>
             <Show
               when={audio()}
               fallback={
@@ -381,13 +372,11 @@ export function AddProvider(p: {
                 />
               </label>
             </Show>
-          </details>
-          <details onToggle={showOptions}>
-            <summary>
+          </Disclosure>
+          <Disclosure reveal label={<>
               <Coins aria-hidden="true" />
               Reported cost <small>Optional</small>
-              <ChevronDown aria-hidden="true" />
-            </summary>
+            </>}>
             <div class="config-grid">
               <label>
                 Field in usage
@@ -416,7 +405,7 @@ export function AddProvider(p: {
               Use a field such as cost or billing.total. Enter 1 for euros or 100 for cents. Reported costs
               take priority over estimates.
             </small>
-          </details>
+          </Disclosure>
           <Show when={status()}>
             <div role="status" class="note">
               {status()}

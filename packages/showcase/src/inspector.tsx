@@ -2,7 +2,7 @@ import { For, Show } from "solid-js";
 import { Layers, Workflow } from "lucide-solid";
 import { javascriptInput, javascriptResult, type ToolRecord } from "../models";
 import type { Summary } from "./stream";
-import { euro } from "./controls";
+import { Disclosure, euro } from "./controls";
 
 function pretty(value: string) {
   try {
@@ -23,12 +23,11 @@ export function Trace(p: { tool: ToolRecord; toggle?: () => void }) {
   })();
   return (
     <div class="trace">
-      <details>
-        <summary>
+      <Disclosure label={<>
           <Workflow size={14} />
           <code>{p.tool.name}</code>
           <span>{p.tool.error ? "Failed" : p.tool.hidden ? "Hidden" : "Completed"}</span>
-        </summary>
+        </>}>
         <Show when={p.tool.args !== "{}"}>
           <small>Input</small>
           <pre>
@@ -40,7 +39,7 @@ export function Trace(p: { tool: ToolRecord; toggle?: () => void }) {
         <Show when={p.tool.name !== "context" && !p.tool.error}>
           <small>Ref · {p.tool.ref}</small>
         </Show>
-      </details>
+      </Disclosure>
       <Show when={p.toggle && !p.tool.error && p.tool.name !== "context"}>
         <button class="reset" onClick={() => p.toggle?.()}>
           {p.tool.hidden ? "Restore" : "Hide"}

@@ -1,3 +1,4 @@
+import { Select } from "@k2b/ui/v2";
 import { tokenCharges, type Price } from "../pricing";
 const Mistral = () => (
   <svg viewBox="0 0 24 20" width="21" height="19" aria-hidden="true">
@@ -13,8 +14,8 @@ export const GitHub = () => (
   </svg>
 );
 
-import { Check, ChevronRight, Info, Layers, ShieldCheck, X } from "lucide-solid";
-import { createSignal, createResource, For, Show, onCleanup, onMount, type JSX } from "solid-js";
+import { Check, ChevronDown, ChevronRight, Info, Layers, ShieldCheck, X } from "lucide-solid";
+import { createUniqueId, createSignal, createResource, For, Show, onCleanup, onMount, type JSX } from "solid-js";
 import { estimate, type Stats } from "../models";
 import type { Turn } from "./stream";
 
@@ -53,6 +54,52 @@ export function IconButton(p: {
     </button>
   );
 }
+export function Picker<T extends string>(p: {
+  label: string;
+  items: readonly T[];
+  text: (value: T) => string;
+  value: T;
+  disabled?: boolean;
+  select: (value: T) => void;
+}) {
+  return (
+    <div class="k2-ui picker">
+      <Select label={p.label} disabled={p.disabled} value={p.value}
+        options={p.items.map((value) => ({ value, label: p.text(value) }))}
+        onChange={(value) => {
+          const item = p.items.find((item) => item === value);
+          if (item !== undefined) p.select(item);
+        }}
+      />
+    </div>
+  );
+}
+
+export function Disclosure(p: { label: JSX.Element; children: JSX.Element; class?: string; reveal?: boolean }) {
+  const id = createUniqueId();
+  const [open, setOpen] = createSignal(false);
+  let section!: HTMLDivElement;
+  function expand() {
+    setOpen(true);
+    if (p.reveal) section.scrollIntoView({ block: "nearest" });
+  }
+  // Keep form controls mounted and reveal invalid fields before the browser focuses them.
+  onMount(() => {
+    section.addEventListener("invalid", expand, true);
+    onCleanup(() => section.removeEventListener("invalid", expand, true));
+  });
+  return (
+    <div ref={section} class={"disclosure " + (p.class ?? "")}>
+      <button type="button" class="disclosure-toggle" aria-expanded={open()} aria-controls={id}
+        onClick={() => open() ? setOpen(false) : expand()}>
+        {p.label}
+        <ChevronDown size={14} aria-hidden="true" />
+      </button>
+      <div id={id} hidden={!open()}>{p.children}</div>
+    </div>
+  );
+}
+
 export function Option(p: {
   title: string;
   description: string;
@@ -247,11 +294,7 @@ export function Details(p: { turn: Turn; direct: boolean; policy: () => void }) 
         <Row name="Audio duration">{s.seconds?.toFixed(2)} s</Row>
       </Show>
       <Show when={hasBreakdown || price?.source !== "reported"}>
-        <details>
-          <summary>
-            {hasBreakdown ? "Token & cost breakdown" : "Cost details"}
-            <ChevronRight />
-          </summary>
+        <Disclosure label={hasBreakdown ? "Token & cost breakdown" : "Cost details"}>
           <Show when={!!s.cacheRead && !charges}>
             <Row name="Input read from cache">{s.cacheRead?.toLocaleString("en-US")}</Row>
           </Show>
@@ -288,20 +331,16 @@ export function Details(p: { turn: Turn; direct: boolean; policy: () => void }) 
                   : "No complete cost or estimate was available."}
             </small>
           </Show>
-        </details>
+        </Disclosure>
       </Show>
-      <details>
-        <summary>
-          Data handling
-          <ChevronRight />
-        </summary>
+      <Disclosure label="Data handling">
         <Row name="Connection">{p.direct ? "Browser to endpoint" : "Via demo server"}</Row>
         <Row name="Provider retention">Unverified</Row>
         <button class="link" onClick={p.policy}>
           <ShieldCheck />
           Usage &amp; policies
         </button>
-      </details>
+      </Disclosure>
     </div>
   );
 }

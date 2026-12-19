@@ -1,4 +1,5 @@
-import { createSignal, onCleanup, For, Show, type JSX } from "solid-js";
+import type { manifest } from "./local-files";
+import { createUniqueId, createSignal, onCleanup, For, Show, type JSX } from "solid-js";
 import {
   AudioLines,
   CloudUpload,
@@ -10,9 +11,10 @@ import {
   SlidersHorizontal,
   X,
 } from "lucide-solid";
+import { javascriptAPI } from "../agent";
 import type { Settings } from "./playground";
 import type { Turn } from "./stream";
-import { IconButton } from "./controls";
+import { Disclosure, IconButton } from "./controls";
 import { documentTypes, imageTypes } from "./attachments";
 
 function Popover(p: {
@@ -20,6 +22,7 @@ function Popover(p: {
   label: string;
   class: string;
   right?: boolean;
+  file?: boolean;
   trigger: JSX.Element;
   disabled?: boolean;
   children: JSX.Element;
@@ -32,7 +35,11 @@ function Popover(p: {
     const r = button.getBoundingClientRect();
     const x = p.right ? r.right - panel.offsetWidth + 6 : r.left;
     panel.style.left = Math.max(8, Math.min(x, innerWidth - panel.offsetWidth - 16)) + "px";
-    panel.style.top = Math.max(8, r.top - panel.offsetHeight - 8) + "px";
+    const above = r.top - 16;
+    const below = innerHeight - r.bottom - 16;
+    if (p.file) panel.style.maxHeight = Math.min(300, Math.max(above, below)) + "px";
+    const down = p.file && above < panel.offsetHeight && below > above;
+    panel.style.top = Math.max(8, down ? r.bottom + 8 : r.top - panel.offsetHeight - 8) + "px";
   }
   function open() {
     panel.showPopover();
@@ -57,14 +64,15 @@ function Popover(p: {
   onCleanup(() => {
     clearTimeout(timer);
     resize.disconnect();
-    window.removeEventListener("scroll", position);
+    window.removeEventListener("scroll", position, true);
     window.removeEventListener("resize", position);
   });
   return (
     <>
       <button
         ref={button}
-        class={p.class + " ib"}
+        class={p.file ? p.class : p.class + " ib"}
+        type="button"
         aria-label={p.label}
         disabled={p.disabled}
         aria-expanded={visible()}
@@ -76,18 +84,25 @@ function Popover(p: {
           toggle(e);
         }}
         onPointerEnter={(e) => {
-          if (p.right && e.pointerType === "mouse" && !pinned) {
+          if ((p.right || p.file) && e.pointerType === "mouse" && !pinned) {
             clearTimeout(timer);
             timer = setTimeout(open, 220);
           }
         }}
         onPointerLeave={later}
+        onFocus={(e) => {
+          if (p.file && e.currentTarget.matches(":focus-visible")) open();
+        }}
+        onBlur={(e) => {
+          if (p.file && !(e.relatedTarget instanceof Node && panel.contains(e.relatedTarget))) hide();
+        }}
       >
         {p.trigger}
       </button>
       <div
         ref={panel}
         id={p.id}
+        classList={{ "file-info": p.file }}
         popover="auto"
         role="dialog"
         aria-label={p.label}
@@ -97,11 +112,11 @@ function Popover(p: {
           if (active) {
             resize.observe(panel);
             window.addEventListener("resize", position);
-            window.addEventListener("scroll", position);
+            window.addEventListener("scroll", position, true);
           } else {
             pinned = false;
             resize.disconnect();
-            window.removeEventListener("scroll", position);
+            window.removeEventListener("scroll", position, true);
             window.removeEventListener("resize", position);
           }
         }}
@@ -119,13 +134,8 @@ function Popover(p: {
 const groups = [
   ["discovery", "search_tools", "Find tools by keyword."],
   ["discovery", "load_tools", "Load tools into this chat."],
-  ["clock", "get_time", "Read the current UTC date and time."],
-  ["javascript", "run_javascript", "Run isolated code with your approval."],
-  ["files", "create_file", "Attach downloadable text files."],
-  ["charts", "plot_chart", "Show bar, pie and line charts."],
-  ["diffs", "diff_text", "Compare two versions of text or code."],
+  ["javascript", "run_javascript", "Calculate, work with files, plot charts and compare text."],
   ["contextTools", "context", "Read, hide and restore tool results."],
-  ["calculator", "calculate", "Perform basic arithmetic."],
   ["orders", "sample_orders", "List 40 fictional orders."],
 ] as const;
 export type ToolSetting = (typeof groups)[number][0];
@@ -189,6 +199,11 @@ export function AgentTools(p: {
           </For>
         </tbody>
       </table>
+      <Disclosure class="api-reference" label="JavaScript API reference">
+        <For each={javascriptAPI}>{(line) => <p>{line}</p>}</For>
+        <pre>{'const file = files.open("sales.csv")\nlet total = 0\nfor (const row of file.rows()) total += Number(row.amount)\nfiles.create("sum.json", JSON.stringify({total}))\nreturn total'}</pre>
+        <small>Files live in this tab until reload. Use files.create("tmp", text, {"{ temporary: true }"}) for a scratch file.</small>
+      </Disclosure>
     </>
   );
 }
@@ -241,13 +256,12 @@ export function ContextMeter(p: {
       </Show>
       <Show when={p.summary}>
         {(s) => (
-          <details>
-            <summary class="condensed">
+          <Disclosure class="condensed" label={<>
               <CircleCheck size={14} />
               Summary active
-            </summary>
+            </>}>
             <small>{s()}</small>
-          </details>
+          </Disclosure>
         )}
       </Show>
       <div class="ctx-action">
@@ -306,6 +320,7 @@ export function Composer(p: { busy: boolean; drop: (files: File[]) => void; chil
 }
 
 export function FileButton(p: {
+  agent: boolean;
   imageRestriction?: string;
   busy: boolean;
   audio?: (file: File) => void;
@@ -315,7 +330,7 @@ export function FileButton(p: {
 }) {
   let picker!: HTMLInputElement, audioPicker!: HTMLInputElement;
   const pick = (images: boolean) => {
-    picker.accept = images ? imageTypes : documentTypes;
+    picker.accept = images ? imageTypes : documentTypes + (p.agent ? ",.xlsx,.tsv" : "");
     picker.click();
   };
   return (
@@ -341,8 +356,8 @@ export function FileButton(p: {
           </small>
         </Show>
         <small>
-          {p.imageRestriction ?? "PNG, JPEG or WebP."} PDF, TXT, MD, JSON or CSV. Select or drop files. Sent
-          once on Run.
+          {p.imageRestriction ?? "PNG, JPEG or WebP."} PDF and images go to the model.
+          {p.agent ? " CSV, TSV, XLSX, JSON, TXT and MD stay local. Run shares names, sizes, headers and sheet names." : " TXT, MD, JSON and CSV text goes to the model."}
         </small>
       </Popover>
       <input
@@ -370,22 +385,76 @@ export function FileButton(p: {
     </>
   );
 }
-export function Chips(p: { files: Turn["files"]; remove?: (index: number) => void }) {
+type FileInfo = ReturnType<typeof manifest>[number];
+const origin = { upload: "Upload", temp: "Temporary", created: "Generated" };
+
+function FilePreview(p: { name: string; local: boolean; info?: FileInfo; enabled?: boolean; image: boolean }) {
+  return (
+    <Popover id={createUniqueId()} class="file-label" file label={p.name}
+      trigger={<>{p.image ? <Image /> : <FileText />}<bdi>{p.name}</bdi></>}>
+      <strong><bdi>{p.name}</bdi></strong>
+      <Show when={p.info} fallback={
+        <small>{p.local ? "No longer available in this chat" : "Attachment contents go to the model"}</small>
+      }>
+        {(info) => (
+          <>
+            <small>
+              {origin[info().kind]} · {info().size.toLocaleString("en-US")} bytes
+            </small>
+            <Show when={p.enabled} fallback={<small>JavaScript is off. File details stay local.</small>}>
+              <small>Shared with the model · Name, size and origin</small>
+              <For each={["columns", "sheets"] as const}>
+                {(key) => {
+                  const fields = () => {
+                    const data = info();
+                    if ("columns" in data) return data[key];
+                    return key === "columns" ? data.columnCount : data.sheetCount;
+                  };
+                  return (
+                    <Show when={fields()} keyed>
+                      {(value) => {
+                        return typeof value === "number"
+                          ? <p>{value} {key} (count only)</p>
+                          : <><p>{key === "columns" ? "Columns" : "Worksheets"}</p>
+                            <For each={value}>{(name) => <bdi>{name}</bdi>}</For></>;
+                      }}
+                    </Show>
+                  );
+                }}
+              </For>
+            </Show>
+          </>
+        )}
+      </Show>
+    </Popover>
+  );
+}
+
+export function Chips(p: {
+  files: Turn["files"];
+  local?: ReadonlyMap<string, FileInfo>;
+  enabled?: boolean;
+  detach?: (id: string) => void;
+  remove?: (index: number) => void;
+}) {
   return (
     <Show when={p.files?.length}>
       <div class="filechips">
         <For each={p.files}>
-          {(f, i) => (
-            <span>
-              {f.image ? <Image /> : <FileText />}
-              <span title={f.name}>{f.name}</span>
-              <Show when={p.remove}>
-                <IconButton title={"Remove " + f.name} click={() => p.remove?.(i())}>
-                  <X />
-                </IconButton>
-              </Show>
-            </span>
-          )}
+          {(f, i) => {
+            const info = () => f.localId ? p.local?.get(f.localId) : undefined;
+            return (
+              <span>
+                <FilePreview local={!!f.localId} name={f.name} image={f.image} info={info()} enabled={p.enabled} />
+                <Show when={f.localId ? info() && p.detach : p.remove}>
+                  <button type="button" class="ib" aria-label={"Remove " + f.name}
+                    onClick={() => f.localId ? p.detach?.(f.localId) : p.remove?.(i())}>
+                    <X />
+                  </button>
+                </Show>
+              </span>
+            );
+          }}
         </For>
       </div>
     </Show>

@@ -2,7 +2,7 @@ import { expect, test, jest } from "bun:test";
 import type { Provider } from "@k2b/nessi/ai";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { maxPairs, chunkSchema } from "../models";
+import { demoCallsPerMinute, maxAgentTurns, maxPairs, chunkSchema, requestSchema } from "../models";
 import { answerBrowser } from "../server/actions";
 import { catalog } from "./fixtures";
 import { demoConfig, renderIndex } from "../server/config";
@@ -34,7 +34,7 @@ test("rolling minute spans midnight, daily spending resets at midnight", () => {
   for (let i = 0; i < 2; i++) slot(limits, "a", now + i * 60).release();
   expect(limits.take("a", now + 1800)).toMatchObject({ reason: "day" });
   const midnight = 86400 * 11;
-  for (let i = 0; i < 10; i++) {
+  for (let i = 0; i < demoCallsPerMinute; i++) {
     const call = slot(limits, "b", midnight - 1);
     call.settle(0.00005);
     call.release();
@@ -375,7 +375,7 @@ test("compaction accepts only an explicit normal stream finish and charges the s
   limits.close();
 });
 
-test("the agent gets the bounded conversation, active summary and clock tool", async () => {
+test("the agent gets the bounded conversation, active summary and sample tool", async () => {
   const limits = createLimits(":memory:", 5);
   let sent;
   const history = [
@@ -404,7 +404,7 @@ test("the agent gets the bounded conversation, active summary and clock tool", a
       { role: "user", content: [{ type: "text", text: "Hi" }] },
     ],
     systemPrompt: expect.stringContaining("Use only available tools"),
-    tools: [expect.objectContaining({ name: "get_time" })],
+    tools: [expect.objectContaining({ name: "sample_orders" })],
   });
   limits.close();
 });
@@ -424,12 +424,12 @@ test("the agent separates text and settles each reported price across a tool cal
       yield { type: "block_start", kind: "text", blockId: "1", index: 0 };
       yield { type: "block_delta", blockId: "1", delta: "Checking." };
       yield { type: "block_end", blockId: "1", index: 0, block: { type: "text", text: "Checking." } };
-      yield { type: "block_start", kind: "tool_call", blockId: "2", index: 1, callId: "c", name: "get_time" };
+      yield { type: "block_start", kind: "tool_call", blockId: "2", index: 1, callId: "c", name: "sample_orders" };
       yield {
         type: "block_end",
         blockId: "2",
         index: 1,
-        block: { type: "tool_call", id: "c", name: "get_time", args: {} },
+        block: { type: "tool_call", id: "c", name: "sample_orders", args: {} },
       };
       yield {
         type: "usage",
@@ -745,26 +745,31 @@ test("the proxy must preserve the public Host for browser requests", async () =>
   }
 });
 
-test("three successive tool calls end with an explicit turn limit", async () => {
-  const limits = createLimits(":memory:", 3, 3);
+test("a long agent run saves the last turn for an answer and accepts the trace on follow-up", async () => {
+  const limits = createLimits(":memory:", 100, 100);
   try {
     let calls = 0;
     const response = await chat(request({ kind: "agent" }), "a", limits, demoGateway, (_, id) =>
-      mock(async function* () {
-        const callId = "clock-" + ++calls;
-        yield { type: "block_start", kind: "tool_call", blockId: callId, index: 0, callId, name: "get_time" };
+      mock(async function* (req) {
+        const callId = "orders-" + ++calls;
+        if (!req.tools?.length) return yield* jsonReply("Finished")(req);
+        yield { type: "block_start", kind: "tool_call", blockId: callId, index: 0, callId, name: "sample_orders" };
         yield {
           type: "block_end",
           blockId: callId,
           index: 0,
-          block: { type: "tool_call", id: callId, name: "get_time", args: {} },
+          block: { type: "tool_call", id: callId, name: "sample_orders", args: {} },
         };
         yield { type: "usage", finishReason: "tool_use", usage: { input: 1, output: 2, total: 3 } };
       })(id),
     );
-    const last = JSON.parse((await response.text()).trim().split("\n").at(-1)!);
-    expect(last).toEqual({ type: "error", reason: "max_turns" });
-    expect(calls).toBe(3);
+    const chunks = (await response.text()).trim().split("\n").map((row) => chunkSchema.parse(JSON.parse(row)));
+    expect(chunks.at(-1)).toMatchObject({ type: "done", calls: maxAgentTurns });
+    const tools = chunks.flatMap((c) => c.type === "tool" ? [c.tool] : []);
+    expect(tools.length).toBe(maxAgentTurns - 1);
+    expect(tools.length).toBeGreaterThan(20);
+    const history = [{ question: "Analyze", answer: "Finished", tools }];
+    expect(requestSchema.safeParse({ model: "vision", prompt: "Continue", history }).success).toBe(true);
   } finally {
     limits.close();
   }
@@ -899,7 +904,6 @@ test("optional cost mapping validates configuration and stays out of the public 
 });
 
 const config = {
-  clock: true,
   context: true,
   discovery: true,
   meter: true,
@@ -1032,7 +1036,7 @@ test("summary provider is allowlisted, isolated from tools and metered separatel
 
 test("reject malformed tool history and never execute submitted calls", async () => {
   const limits = createLimits(":memory:", 2);
-  const record = { name: "get_time", ref: "abc", args: "{}", result: "old", hidden: true, error: false };
+  const record = { name: "sample_orders", ref: "abc", args: "{}", result: "old", hidden: true, error: false };
   const body = (tools: unknown[]) =>
     request({ kind: "agent", history: [{ question: "q", answer: "a", tools }] });
   for (const tools of [[record, record], [{ ...record, name: "shell" }], [{ ...record, args: "not JSON" }]]) {
@@ -1137,7 +1141,7 @@ test("a failed automatic summary stops the progress indicator before the origina
 test("restoring a chat keeps the context read reference without replaying its copy of hidden text", async () => {
   const limits = createLimits(":memory:", 5);
   const tools = [
-    { name: "get_time", ref: "first", args: "{}", result: "full-only", hidden: true, error: false },
+    { name: "sample_orders", ref: "first", args: "{}", result: "full-only", hidden: true, error: false },
     {
       name: "context",
       ref: "read",
@@ -1184,12 +1188,12 @@ test.each([true, false])("an in-task summary reports its own cost and tool bound
         }
         if (++main === 3) return yield* jsonReply("OK")(req);
         const callId = "c" + main;
-        yield { type: "block_start", kind: "tool_call", blockId: callId, index: 0, callId, name: "get_time" };
+        yield { type: "block_start", kind: "tool_call", blockId: callId, index: 0, callId, name: "sample_orders" };
         yield {
           type: "block_end",
           blockId: callId,
           index: 0,
-          block: { type: "tool_call", id: callId, name: "get_time", args: {} },
+          block: { type: "tool_call", id: callId, name: "sample_orders", args: {} },
         };
         yield { type: "usage", finishReason: "tool_use", usage: { input: 1000, output: 10, total: 1010 } };
       })(id),
@@ -1232,12 +1236,12 @@ test("oversized automatic summary is rejected before use while the chat continue
   limits.close();
 });
 
-test.each([0, 1, 5, 6, 9])(
-  "the agent saves the last call for its answer with %i calls already used",
-  async (used) => {
+test.each([10, 9, 5, 4, 1])(
+  "the agent saves the last call for its answer with %i calls remaining",
+  async (left) => {
     jest.setSystemTime(new Date(now * 1000));
     try {
-      const limits = createLimits(":memory:", 30, 30);
+      const limits = createLimits(":memory:", 100, 100);
       const calls: string[] = [];
       const gateway = (_: unknown, id: string) =>
         mock(async function* (req) {
@@ -1251,15 +1255,15 @@ test.each([0, 1, 5, 6, 9])(
             blockId: callId,
             index: 0,
             callId,
-            name: "get_time",
+            name: "sample_orders",
           };
           yield {
             type: "block_end",
             blockId: callId,
             index: 0,
-            block: { type: "tool_call", id: callId, name: "get_time", args: {} },
+            block: { type: "tool_call", id: callId, name: "sample_orders", args: {} },
           };
-          const input = used === 1 || used === 6 ? 1000 : 10;
+          const input = left === 9 || left === 4 ? 1000 : 10;
           yield { type: "usage", finishReason: "tool_use", usage: { input, output: 2, total: input + 2 } };
         })(id);
       const run = () =>
@@ -1270,16 +1274,16 @@ test.each([0, 1, 5, 6, 9])(
           demoGateway,
           gateway,
         );
-      for (let i = 0; i < used; i++) slot(limits, "a").release();
+      for (let i = 0; i < demoCallsPerMinute - left; i++) slot(limits, "a").release();
       const response = await run();
       const body = await response.text();
       expect(body).toContain('"text":"answer"');
       const result = JSON.parse(body.trim().split("\n").at(-1)!);
       expect(result.toolsLimited).toBe(true);
-      expect(calls).toHaveLength(10 - used);
+      expect(calls).toHaveLength(left);
       expect(calls.at(-1)).toBe("vision");
       const summaries = calls.filter((id) => id === "text").length;
-      if (used === 9) expect(summaries).toBe(0);
+      if (left === 1) expect(summaries).toBe(0);
       else {
         expect(calls[0]).toBe("text");
         expect(result.compaction).toMatchObject({ applied: true, tokens: 14 * summaries });
@@ -1378,7 +1382,7 @@ test("tool discovery loads only authorized tools and restores them in the next r
         mock(async function* (req) {
           seen.push(req.tools?.map((t) => t.name) ?? []);
           if (seen.length > 1) return yield* jsonReply("OK")(req);
-          const call = { id: "c", name: "load_tools", args: { names: ["get_time", "run_javascript"] } };
+          const call = { id: "c", name: "load_tools", args: { names: ["sample_orders", "run_javascript"] } };
           yield { type: "block_start", kind: "tool_call", blockId: "c", index: 0, callId: "c", name: call.name };
           yield { type: "block_end", blockId: "c", index: 0, block: { type: "tool_call", ...call } };
           yield { type: "usage", finishReason: "tool_use", usage: { input: 1, output: 2, total: 3 } };
@@ -1392,9 +1396,9 @@ test("tool discovery loads only authorized tools and restores them in the next r
     await (await run({ history, context: { ...context, javascript: false } })).text();
     expect(seen).toEqual([
       base,
-      [...base, "get_time", "run_javascript"],
-      [...base, "get_time", "run_javascript"],
-      [...base, "get_time"],
+      [...base, "run_javascript", "sample_orders"],
+      [...base, "run_javascript", "sample_orders"],
+      [...base, "sample_orders"],
     ]);
   } finally {
     limits.close();
@@ -1407,18 +1411,15 @@ test.each([
 ])("catalog discovery and both artifacts work with %j", async ({ query, text }) => {
   const limits = createLimits(":memory:", 100, 100);
   const controller = new AbortController();
-  const names = ["get_time", "run_javascript", "plot_chart", "create_file"];
+  const names = ["run_javascript"];
   const steps = [
     { name: "search_tools", args: { query } },
     { name: "load_tools", args: { names } },
-    { name: "get_time", args: {} },
-    { name: "run_javascript", args: { code: "return 42" } },
-    { name: "plot_chart", args: { title: "UTC", bars: [{ label: "Elapsed", value: 42 }] } },
-    { name: "create_file", args: { name: "day-progress.json", content: "{}" } },
+    { name: "run_javascript", args: { code: 'plot.bar("UTC", {elapsed:42}); files.create("day-progress.json", "{}"); return 42' } },
   ];
   let calls = 0;
   try {
-    const context = { ...config, automatic: false, javascript: true, files: true, charts: true, diffs: true };
+    const context = { ...config, automatic: false, javascript: true };
     const response = await chat(
       request({ kind: "agent", context }, "https://demo.test", controller.signal),
       "a", limits, demoGateway, (_, id) => mock(async function* (req) {
@@ -1427,7 +1428,7 @@ test.each([
           const search = req.messages.find((m) => m.role === "tool_result" && m.name === "search_tools");
           // A truncated catalog reaches the model as a string instead of the full array.
           const matches = search?.role === "tool_result" && search.result;
-          if (query === "") expect(matches).toBeArrayOfSize(8);
+          if (query === "") expect(matches).toBeArrayOfSize(3);
           else expect(matches).toEqual(expect.arrayContaining(names.map((name) => expect.objectContaining({ name }))));
         }
         if (!step || !req.tools?.some((tool) => tool.name === step.name)) return yield* jsonReply(text)(req);
@@ -1445,7 +1446,7 @@ test.each([
         const reply = new Request("https://demo.test/api/tool", {
           method: "POST",
           headers: { host: "demo.test", origin: "https://demo.test", "content-type": "application/json" },
-          body: JSON.stringify({ id: row.id, result: { ok: true, value: "42" } }),
+          body: JSON.stringify({ id: row.id, result: { ok: true, value: "42", output: true } }),
         });
         expect((await answerBrowser(reply, "a")).status).toBe(204);
       }
@@ -1453,7 +1454,7 @@ test.each([
       last = row;
     }
     expect(tools).toEqual(steps.map((s) => s.name));
-    expect(last).toMatchObject({ type: "done", calls: 7 });
+    expect(last).toMatchObject({ type: "done", calls: 4 });
   } finally {
     controller.abort();
     limits.close();
@@ -1462,9 +1463,9 @@ test.each([
 
 test("an empty final answer at the minute cap explains the limit", async () => {
   jest.setSystemTime(new Date(now * 1000));
-  const limits = createLimits(":memory:", 30, 30);
+  const limits = createLimits(":memory:", 100, 100);
   try {
-    for (let i = 0; i < 9; i++) slot(limits, "a").release();
+    for (let i = 0; i < demoCallsPerMinute - 1; i++) slot(limits, "a").release();
     const response = await chat(request({ kind: "agent" }), "a", limits, demoGateway, (_, id) =>
       mock(jsonReply(""))(id),
     );
