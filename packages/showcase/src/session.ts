@@ -7,6 +7,7 @@ import { sandbox } from "./sandbox";
 import {
   approvalMs,
   runTimeout,
+  type Activity,
   type JavascriptResult,
   quotaSchema,
   type Quota,
@@ -17,7 +18,7 @@ import {
 } from "../models";
 import { AnswerError, acceptedSummary, readAnswer, type Summary, type Turn, type Session } from "./stream";
 
-import { load, type Connection, type Settings } from "./playground";
+import { historyForStorage, load, type Connection, type Settings } from "./playground";
 
 export type ApprovalChoice = "once" | "run" | "decline";
 
@@ -43,8 +44,18 @@ export function workspace() {
     try {
       localStorage.setItem("nessi." + key, JSON.stringify(data));
     } catch {
+      if (key === "prefs") {
+        saved.unavailable.add("prefs");
+        warn("Could not save your budget. Free browser storage and review Usage & policies to resume direct requests.");
+        return;
+      }
       warn("Could not save changes in this browser. Check storage or delete old chats.");
     }
+  }
+  function writeHistory() {
+    const { sessions, omitted } = historyForStorage(history());
+    if (omitted) warn("Some older previews only remain in this tab. Delete old chats to free space.");
+    write("history", sessions);
   }
   function settings(changes: Partial<Settings>) {
     if (changes.budget !== undefined && saved.unavailable.delete("prefs")) warn("");
@@ -61,7 +72,7 @@ export function workspace() {
   );
   const [running, setRunning] = createSignal<AbortController>();
 
-  // Private to this tab. Neither files nor local output are part of Session or Run.
+  // Files, charts and diffs stay in this tab. Only preview source is saved with the turn.
   type Desk = { files: LocalFile[]; outputs: Map<number, Output[][]> };
   const desks = new Map<string, Desk>();
   const [desk, showDesk] = createSignal<Desk>({ files: [], outputs: new Map() });
@@ -70,7 +81,8 @@ export function workspace() {
     desks.set(current.id, next);
     showDesk(next);
   }
-  const [processing, setProcessing] = createSignal(false);
+  // Activity belongs to the active run, never to a stored turn.
+  const [activity, setActivity] = createSignal<Activity | "waiting" | "running" | "result">();
   const [approval, setApproval] = createSignal<{
     code: string;
     decide: (choice: ApprovalChoice) => void;
@@ -151,7 +163,7 @@ export function workspace() {
   function remove(id: string) {
     desks.delete(id);
     setHistory((list) => list.filter((s) => s.id !== id));
-    write("history", history());
+    writeHistory();
     if (id === current.id) start();
   }
   function persist(connection?: string) {
@@ -166,7 +178,7 @@ export function workspace() {
     setHistory((list) => [snapshot, ...list.filter((s) => s.id !== current.id)].slice(0, 30));
     for (const id of desks.keys())
       if (!history().some((s) => s.id === id)) desks.delete(id);
-    write("history", history());
+    writeHistory();
   }
   function budgetError(model: Model, audio = false) {
     if (saved.unavailable.has("prefs")) return reviewBudget;
@@ -210,6 +222,7 @@ export function workspace() {
       );
     }
     if (!compact) setCurrent("turns", index, { request, model, files, text: "" });
+    setActivity(compact ? undefined : "waiting");
     setRunning(controller);
     let stats: Stats | undefined;
     let blocked: string | undefined;
@@ -217,6 +230,7 @@ export function workspace() {
     let permission: ApprovalChoice = "once";
     async function javascript(code: string): Promise<JavascriptResult> {
       signal.throwIfAborted();
+      setActivity(undefined);
       if (permission === "once") {
         permission = await new Promise<ApprovalChoice>((resolve) => {
           const cancel = () => decide("decline");
@@ -234,10 +248,10 @@ export function workspace() {
         signal.throwIfAborted();
       }
       if (permission === "decline") return { ok: false, error: "Approval declined or expired. Do not retry." };
-      setProcessing(true);
+      setActivity("running");
       const execution = await sandbox({ code, files: desk().files }, signal)
         .catch(() => undefined)
-        .finally(() => setProcessing(false));
+        .finally(() => setActivity(undefined));
       signal.throwIfAborted();
       if (!execution) return { ok: false, error: "Local processing failed or timed out. Try a smaller file." };
       const { result, files: next, outputs } = execution;
@@ -246,7 +260,16 @@ export function workspace() {
         // Browser actions run serially, immediately before their tool result is streamed.
         const position = current.turns[index].tools?.length ?? 0;
         const byTool = [...(all.get(index) ?? [])];
-        byTool[position] = [...(byTool[position] ?? []), ...outputs];
+        const local = [...(byTool[position] ?? [])];
+        const previews = [...(current.turns[index].previews ?? [])];
+        let offset = local.length + previews.filter((p) => p.tool === position).length;
+        for (const item of outputs) {
+          if (item.kind === "preview") previews.push({ ...item, tool: position, position: offset });
+          else local.push(item);
+          offset++;
+        }
+        if (previews.length) setCurrent("turns", index, "previews", previews);
+        byTool[position] = local;
         all.set(index, byTool);
         updateDesk(next, all);
       }
@@ -263,20 +286,25 @@ export function workspace() {
         : undefined,
       beforeNext() {
         blocked = budgetError(model);
-        if (blocked) throw new AnswerError(blocked);
+        return blocked;
       },
     };
     try {
       for await (const chunk of readAnswer(input, signal, direct, undefined, javascript)) {
         signal.throwIfAborted();
         switch (chunk.type) {
+          case "activity":
+            setActivity(chunk.activity);
+            break;
           case "tool":
+            setActivity("result");
             setCurrent("turns", index, (turn) => ({
               tools: [...(turn.tools ?? []), chunk.tool],
               toolOffsets: [...(turn.toolOffsets ?? []), turn.text.length],
             }));
             break;
           case "compacting":
+            if (!compact) setActivity("waiting");
             setSummarizing(chunk.active);
             break;
           case "summary":
@@ -296,9 +324,11 @@ export function workspace() {
             hidden = chunk.hidden;
             break;
           case "decision":
+            setActivity(undefined);
             setCurrent("turns", index, "scores", chunk.scores);
             break;
           case "text":
+            if (chunk.text.trim()) setActivity(undefined);
             if (compact) summaryText += chunk.text;
             else setCurrent("turns", index, "text", (text) => text + chunk.text);
             break;
@@ -352,6 +382,7 @@ export function workspace() {
       // Releasing the UI can synchronously restore a different session on browser Back.
       controller.abort();
       persist(connection);
+      setActivity(undefined);
       setSummarizing(false);
       setRunning(undefined);
       if (!route) void quota();
@@ -360,7 +391,7 @@ export function workspace() {
   return {
     settings,
     approval,
-    processing,
+    activity,
     desk,
     updateDesk,
     summarizing,

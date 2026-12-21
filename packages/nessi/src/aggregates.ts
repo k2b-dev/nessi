@@ -2,6 +2,7 @@
 // nessi - Loop aggregate helpers
 // ============================================================================
 
+import { rejectedBeforeGeneration } from "./ai/shared/errors.js";
 import type {
   LoopAggregate,
   CompactionReport,
@@ -14,7 +15,7 @@ import type {
 } from "./types.js";
 
 export const cloneUsage = (usage: Usage | undefined): Usage | undefined =>
-  usage ? { ...usage, ...(usage.cost && { cost: { ...usage.cost } }) } : undefined;
+  usage ? { ...usage, ...(usage.cost && { cost: { ...usage.cost } }), ...(usage.reportedCost && { reportedCost: { ...usage.reportedCost } }) } : undefined;
 
 export const mergeUsage = (left: Usage | undefined, right: Usage | undefined): Usage | undefined => {
   if (!right) return cloneUsage(left);
@@ -30,9 +31,15 @@ export const mergeUsage = (left: Usage | undefined, right: Usage | undefined): U
   if (left.cacheWrite !== undefined || right.cacheWrite !== undefined) {
     next.cacheWrite = (left.cacheWrite ?? 0) + (right.cacheWrite ?? 0);
   }
-  if (left.cost && right.cost && left.cost.currency === right.cost.currency) {
-    const amount = left.cost.amount + right.cost.amount;
-    if (Number.isFinite(amount)) next.cost = { amount, currency: left.cost.currency };
+  for (const key of ["cost", "reportedCost"] as const) {
+    const a = left[key], b = right[key];
+    if (a && b && a.currency === b.currency && Number.isFinite(a.amount + b.amount)) {
+      next[key] = { amount: a.amount + b.amount, currency: a.currency };
+    }
+  }
+  if (left.estimated || right.estimated) next.estimated = true;
+  if (left.audioSeconds !== undefined || right.audioSeconds !== undefined) {
+    next.audioSeconds = (left.audioSeconds ?? 0) + (right.audioSeconds ?? 0);
   }
   if (left.reasoning !== undefined || right.reasoning !== undefined) {
     next.reasoning = (left.reasoning ?? 0) + (right.reasoning ?? 0);
@@ -114,9 +121,18 @@ export const aggregateFromTurns = (
   const toolIssues = issues.filter((issue): issue is LoopToolIssueAggregate =>
     issue.kind === "malformed_tool_call" || issue.kind === "cancelled_tool_call",
   );
-  const requests = [...clonedTurns.filter(t => !t.resumed), ...compactions.filter(c => c.requested)];
+  // Keep the rejection in the trace without inventing a zero-valued gateway charge.
+  const requests = [
+    ...clonedTurns.filter(t => !t.resumed && (t.usage || t.message.content.length || !t.issues?.some(
+      issue => issue.kind === "provider_error" && (issue.notSent || rejectedBeforeGeneration(issue)),
+    ))),
+    ...compactions.filter(c => c.requested && !c.rejected),
+  ];
   const usage = requests.reduce((mergedUsage, turn) => mergeUsage(mergedUsage, turn.usage), undefined as Usage | undefined);
-  if (usage?.cost && requests.some(turn => !turn.usage)) delete usage.cost;
+  if (usage && requests.some(turn => !turn.usage)) {
+    delete usage.cost;
+    delete usage.reportedCost;
+  }
   return {
     turns: clonedTurns,
     ...copyCompactions(compactions),
@@ -132,7 +148,9 @@ export const aggregateFromTurns = (
     toolMalformedCount: toolIssues.filter((issue) => issue.kind === "malformed_tool_call").length,
     toolCancelledCount: toolIssues.filter((issue) => issue.kind === "cancelled_tool_call").length,
     toolIssues: toolIssues.map(cloneToolIssue),
-    assistantMessageCount: clonedTurns.length,
+    assistantMessageCount: clonedTurns.filter(turn =>
+      turn.message.content.length || turn.usage || (turn.stopReason !== "error" && turn.stopReason !== "interrupted"),
+    ).length,
   };
 }
 

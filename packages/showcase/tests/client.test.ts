@@ -2,9 +2,26 @@ import { expect, test } from "bun:test";
 import { catalog } from "./fixtures";
 import { restoreStore } from "../agent";
 const models = catalog.chat;
-import { answerPart, conversation, decodeAnswer, type Turn } from "../src/stream";
+import { answerPart, outputsFor, conversation, decodeAnswer, type Turn } from "../src/stream";
+import { paint } from "../src/highlight";
+import { cleanSuggestion, defaultFollowUp, suggestionRequest } from "../src/suggestion";
+import { historyForStorage } from "../src/playground";
 
 const done = { type: "done", truncated: false, elapsedMs: 42 } as const;
+
+test("preview source highlights markup as inert text and keeps JSON indentation separate", async () => {
+  const source = [
+    '<button onclick="start()">Start</button>',
+    "<style>", "button { color: red }", "</style>",
+    "<script>", 'const score = {', '  "points": 1', "}", "</script>",
+  ].join("\n");
+  const html = await paint(source, "html");
+  expect(html).toContain("--shiki-dark");
+  expect(html).not.toMatch(/<(button|style|script)\b/i);
+  expect(html).not.toContain("--prefix:");
+  expect(html.replace(/<[^>]+>/g, "").replaceAll("&#x3C;", "<").trim()).toBe(source);
+  expect(await paint('{\n  "points": 1\n}')).toContain("--prefix:");
+});
 
 async function collect(response: Response) {
   const events = [];
@@ -183,6 +200,52 @@ test("compaction keeps the newest full exchange and skips failed turns without c
   expect(() => acceptedSummary("no finish", undefined, 1)).toThrow();
 });
 
+test("follow-ups use a bounded, tool-free request with only the latest exchange", () => {
+  const turn: Turn = {
+    request: { kind: "agent", ...demo("agent"), maxTokens: 512, model: models[0].id },
+    model: models[0],
+    text: "The chart is ready.",
+    files: [{ name: "private.csv", image: false }],
+    tools: [{ name: "run_javascript", args: "{}", result: "raw data", ref: "one", hidden: false, error: false }],
+    done,
+  };
+  const request = suggestionRequest(turn, "Suggest a small improvement.");
+  expect(request?.systemPrompt).toBe("Suggest a small improvement.");
+  expect(defaultFollowUp).toContain("If there is no meaningful follow-up, return an empty response.");
+  expect(defaultFollowUp).not.toContain("JavaScript");
+  expect(request).toMatchObject({ kind: "plain", model: turn.model.id, history: [], maxTokens: 256 });
+  expect(request?.prompt).toContain(turn.text);
+  expect(JSON.stringify(request)).not.toMatch(/private\.csv|raw data|run_javascript/);
+  expect(suggestionRequest({ ...turn, text: "x".repeat(9000) }, defaultFollowUp)?.prompt.length).toBeLessThan(1600);
+  expect(suggestionRequest({ ...turn, done: undefined }, defaultFollowUp)).toBeUndefined();
+  expect(suggestionRequest({ ...turn, done: { ...done, truncated: true } }, defaultFollowUp)).toBeUndefined();
+  expect(suggestionRequest({ ...turn, error: "Stopped" }, defaultFollowUp)).toBeUndefined();
+});
+
+test("empty responses remain identifiable without suppressing ordinary chat errors", async () => {
+  await expect(collect(new Response('{"type":"error","reason":"empty"}\n'))).rejects.toMatchObject({
+    reason: "empty",
+    message: "The model returned no text. Try another input.",
+  });
+});
+
+test("a suggestion must be a short single-line draft", () => {
+  expect(cleanSuggestion('  „Zeig mir den Verlauf.“\n')).toBe("Zeig mir den Verlauf.");
+  expect(cleanSuggestion("x".repeat(79), 79)).toHaveLength(79);
+  expect(cleanSuggestion("x".repeat(80), 79)).toBeUndefined();
+  for (const value of ["", '""', "  ", "one\ntwo", "x".repeat(101), "abc\u202Edef", "a\u0000b"])
+    expect(cleanSuggestion(value)).toBeUndefined();
+});
+
+test("custom prompts survive a reload without history and reset independently", () => {
+  const settings = { month: "", spent: 0, budget: null, local: false,
+    systemPrompt: "Answer in German.", compactPrompt: "Keep names.", followUpPrompt: "Suggest a chart." };
+  const reread = (value: unknown) =>
+    load((key) => key === "prefs" ? JSON.stringify(value) : null).settings;
+  expect(reread(settings)).toMatchObject(settings);
+  expect(reread({ ...settings, compactPrompt: null })).toMatchObject({ ...settings, compactPrompt: null });
+});
+
 test("legacy preferences keep history and budget and drop the discontinued block flag", () => {
   const saved = prefs.parse({ month: "2026-01", spent: 1.2, budget: 10, block: true, local: false });
   expect(saved).toEqual({
@@ -192,6 +255,10 @@ test("legacy preferences keep history and budget and drop the discontinued block
     local: false,
     theme: "system",
     language: "browser",
+    systemPrompt: null,
+    compactPrompt: null,
+    followUpPrompt: null,
+    suggestions: true,
     javascript: true,
     contextTools: true,
     discovery: true,
@@ -204,7 +271,7 @@ test("legacy preferences keep history and budget and drop the discontinued block
   });
   const legacy = prefs.parse({ local: false, budget: null, month: "", spent: 0, discovery: false });
   expect(legacy.orders).toBe(false);
-  const optedOut = { ...saved, automatic: false, agentCompact: false };
+  const optedOut = { ...saved, suggestions: false, automatic: false, agentCompact: false };
   expect(prefs.parse(optedOut)).toEqual(optedOut);
 });
 test("dropped documents keep their order and image restrictions apply to the entire selection", async () => {
@@ -282,7 +349,8 @@ test("a personal provider receives the request directly and failures never retry
         return new Response(null, { status: 400 });
       if (calls.length > 1) return new Response(null, { status: 401 });
       return new Response(
-        'data: {"choices":[{"delta":{"content":"Direct"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+        'data: {"choices":[{"delta":{"reasoning_content":"private"}}]}\n\n' +
+          'data: {"choices":[{"delta":{"content":"Direct"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
         { headers: { "content-type": "text/event-stream" } },
       );
     },
@@ -298,7 +366,12 @@ test("a personal provider receives the request directly and failures never retry
     return chunks;
   };
   try {
-    expect(await run()).toContainEqual({ type: "text", text: "Direct" });
+    const chunks = await run();
+    expect(chunks.slice(0, 2)).toEqual([
+      { type: "activity", activity: "thinking" },
+      { type: "text", text: "Direct" },
+    ]);
+    expect(JSON.stringify(chunks)).not.toContain("private");
     await expect(run()).rejects.toThrow("could not complete");
     expect(calls).toEqual(["/v1/chat/completions", "/v1/chat/completions"]);
   } finally {
@@ -311,6 +384,8 @@ test("reject malformed stream events before they reach a saved conversation", as
     { type: "done" },
     { ...done, total: -1 },
     { type: "text", text: 42 },
+    { type: "activity", activity: "unknown" },
+    { type: "activity", activity: "thinking", delta: "private" },
     { type: "decision", scores: [{ name: "A", probability: 2 }] },
     { type: "error", reason: "other" },
     null,
@@ -413,10 +488,41 @@ test("reported prices take priority even at zero, no implicit unit or currency c
   expect(read({ charge: { total: "12" } })).toBeUndefined();
   expect(read({ charge: { total: -1 } })).toBeUndefined();
   const billing = meter({ rates: { input: 2, output: 3, second: 1 } });
-  billing.record(read({ charge: { total: 0 } }), { input: 900, output: 20 });
+  const { afterRequest } = billing.options().hooks;
+  const usage = { input: 900, output: 20, total: 920, cost: { amount: 1, currency: "EUR" } };
+  afterRequest({ status: "completed", usage: { ...usage, reportedCost: read({ charge: { total: 0 } }) } });
   expect(billing.total()).toEqual({ amount: 0, source: "reported" });
-  billing.record({ amount: 35, currency: "USD" }, { seconds: 1 });
+  afterRequest({ status: "completed", usage: { ...usage, reportedCost: { amount: 35, currency: "USD" } } });
   expect(billing.total()).toEqual({ amount: 1, source: "mixed" });
-  billing.record();
+  afterRequest({ status: "failed" });
   expect(billing.total()).toBeUndefined();
+});
+
+test("preview source stays local and keeps its output position through a history round trip", () => {
+  const source = { title: "Demo", html: "<p>Private data</p>", css: "", js: "alert(1)" };
+  const turn: Turn = {
+    request: { ...demo("agent"), kind: "agent", model: models[0].id, maxTokens: 100 },
+    model: models[0],
+    text: "Done",
+    previews: [1, 3].map((position) => ({ kind: "preview", source, tool: 0, position })),
+    tools: [{ name: "run_javascript", ref: "a", args: "{}", result: "{}", hidden: false, error: false }],
+    done,
+  };
+  const saved = JSON.stringify([{ id: "session", updated: 123, turns: [turn] }]);
+  const { turns } = load((k) => (k === "history" ? saved : null)).history[0];
+  expect(outputsFor(turns[0], 0)).toEqual(turn.previews!);
+  expect(outputsFor(turns[0], 1)).toEqual([]);
+  expect(outputsFor(turns[0], 0, [
+    { kind: "file", name: "info.txt", id: "a" },
+    { kind: "diff", before: "a", after: "b" },
+  ]).map((output) => output.kind)).toEqual(["file", "preview", "diff", "preview"]);
+  expect(JSON.stringify(conversation(turns))).not.toContain("Private data");
+  const history = [{ id: "s", updated: 123, turns: [turn, turn] }, { id: "old", updated: 1, turns: [turn] }];
+  const { sessions, omitted } = historyForStorage(history, JSON.stringify(turn.previews).length);
+  expect(omitted).toBe(true);
+  expect(sessions[0].turns[1].previews).toEqual(turn.previews);
+  expect(sessions[0].turns[0].previews).toBeUndefined();
+  expect(sessions[1].turns[0].previews).toBeUndefined();
+  expect(sessions[1].turns[0].text).toBe("Done");
+  expect(history[1].turns[0].previews).toHaveLength(2);
 });

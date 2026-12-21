@@ -216,11 +216,14 @@ export function dialogs() {
   return { View, open, close, notify, copy };
 }
 
-export function Source(p: { text: string }) {
-  const [module] = createResource(() => import("./highlight").catch(() => null));
+export function Source(p: { text: string; lang?: "html" | "json" }) {
+  const [markup] = createResource(
+    () => p.text,
+    (text) => import("./highlight").then(({ paint }) => paint(text, p.lang)).catch(() => null),
+  );
   return (
-    <Show when={module()} fallback={<pre>{p.text}</pre>}>
-      {(renderer) => <div innerHTML={renderer().paint(p.text)} />}
+    <Show when={!markup.loading && markup()} fallback={<pre>{p.text}</pre>}>
+      {(html) => <div classList={{ "json-source": p.lang !== "html" }} innerHTML={html()} />}
     </Show>
   );
 }
@@ -316,7 +319,7 @@ export function Details(p: { turn: Turn; direct: boolean; policy: () => void }) 
                       {c.tokens.toLocaleString("en-US")} {c.label.toLowerCase()}
                     </b>
                     <span>{euro(c.rate)}</span>
-                    <span>{euro((c.rate * c.tokens) / 1e6)}</span>
+                    <span>{euro(estimate({ input: c.rate, output: 0 }, { input: c.tokens, output: 0 }))}</span>
                   </>
                 )}
               </For>
@@ -327,7 +330,7 @@ export function Details(p: { turn: Turn; direct: boolean; policy: () => void }) 
               {price?.source === "mixed"
                 ? "Includes reported costs and estimates for calls without a reported price."
                 : price
-                  ? "Calculated from token usage and configured rates."
+                  ? "Estimated from usage and configured rates."
                   : "No complete cost or estimate was available."}
             </small>
           </Show>

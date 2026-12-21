@@ -1,3 +1,4 @@
+import { RequestBlockedError, RequestHookError } from "./ai/hooks.js";
 // ============================================================================
 // nessi - Core Loop
 // ============================================================================
@@ -81,7 +82,8 @@ const trailingMalformedTurns = (entries: StoreEntry[]): number => {
   return count;
 };
 
-export const nessi = (options: NessiOptions): NessiLoop => {
+export function nessi<TMeta = unknown>(options: NessiOptions<TMeta>): NessiLoop<TMeta>;
+export function nessi(options: NessiOptions): NessiLoop {
   const { compaction, compactionThreshold, keepRecentRatio, meter, maxToolResultChars } = contextSettings(options);
   rejectRemovedOptions(options, {
     creditStore: "Check budgets in the application, for example from loop_end.aggregate.usage.",
@@ -196,9 +198,9 @@ export const nessi = (options: NessiOptions): NessiLoop => {
     try {
       return yield* runCompaction(compaction, {
         agentId, loopId, provider, reason, signal, estimatedTokens, fillRatio, focus,
-      }, entries, store, log.compactions, end, maxToolResultChars);
+      }, entries, store, log.compactions, end, maxToolResultChars, options.hooks);
     } catch (error) {
-      if (signal.aborted) throw error;
+      if (signal.aborted || error instanceof RequestBlockedError || error instanceof RequestHookError) throw error;
       retryOnOverflow = !overflow && error instanceof ProviderError && error.retryable && !error.retryAfterMs;
       const issue = runtimeIssue(new Error(`Compaction failed: ${toErrorMessage(error)}`));
       recordIssue(issue);
@@ -308,7 +310,7 @@ export const nessi = (options: NessiOptions): NessiLoop => {
         const turn = yield* readProviderTurn(log, turnCtx, store, provider, {
           systemPrompt, messages, tools: toolSnapshot.providerTools, temperature, maxOutputTokens,
           reasoningEffort, extraBody, signal, ...(toolArgsPreview !== undefined ? { toolArgsPreview } : {}),
-        });
+        }, options.hooks);
         if (turn.kind === "overflow") {
           const { overflowRatio } = turn;
           if (compaction && !compactionRetried) {
@@ -401,6 +403,10 @@ export const nessi = (options: NessiOptions): NessiLoop => {
       }
 
     } catch (error) {
+      if (error instanceof RequestBlockedError) {
+        yield { ...loopEndEvent("blocked"), meta: error.meta };
+        return;
+      }
       if (signal.aborted) {
         yield loopEndEvent("aborted");
         return;
@@ -422,7 +428,7 @@ export const nessi = (options: NessiOptions): NessiLoop => {
       if (event.type === "turn_start") openTurn = { turnId: event.turnId, turnIndex: event.turnIndex };
       else if (event.type === "turn_end") openTurn = undefined;
       else if (event.type === "loop_end" && openTurn) {
-        const stopReason = event.reason === "aborted" ? "interrupted" : "error";
+        const stopReason = event.reason === "blocked" ? "blocked" : event.reason === "aborted" ? "interrupted" : "error";
         const message = buildAssistantMessageFromContent(provider.model, [], undefined, stopReason, provider.name);
         yield { type: "turn_end", agentId, loopId, ...openTurn, message };
         openTurn = undefined;

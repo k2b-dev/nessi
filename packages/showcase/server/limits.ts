@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { createHmac } from "node:crypto";
 import ipaddr from "ipaddr.js";
-import { demoCallsPerMinute, limitsFor, maxSeconds, type Catalog, type Model, type Protocol, type QuotaReason } from "../models";
+import { demoCallsPerMinute, type QuotaReason } from "../models";
 
 type Rejection = { reason: QuotaReason; retry: number };
 
@@ -11,32 +11,15 @@ export function network(ip: string) {
 }
 
 const cent = 10_000; // integer millionths of a euro
-export function reservation(model: Model, group: Protocol, maxTokens: number) {
-  const rates = model.rates;
-  if (!rates) return cent;
-  if (group === "audio")
-    return rates.second === undefined ? cent : Math.max(1, Math.ceil(rates.second * maxSeconds * 1e6));
-  const input = Math.max(rates.input, rates.cacheRead ?? 0, rates.cacheWrite ?? 0);
-  const output = group === "chat" ? maxTokens * rates.output : 0;
-  return Math.max(1, Math.ceil(limitsFor(model).window * input + output));
-}
-
-export function demoBudgets(env: Record<string, string | undefined>, catalog: Catalog) {
+export function demoBudgets(env: Record<string, string | undefined>) {
   const daily = Number(env.DAILY_CENTS ?? 100);
   const network = Number(env.NETWORK_DAILY_CENTS ?? 2);
   if (!Number.isSafeInteger(daily) || daily <= 0) throw Error("Set DAILY_CENTS to a positive integer.");
   if (!Number.isSafeInteger(network) || network <= 0) throw Error("Set NETWORK_DAILY_CENTS to a positive integer.");
-  const available = Math.min(daily, network) * cent;
-  for (const group of ["chat", "decision", "audio"] as const) {
-    for (const model of catalog[group]) {
-      if (reservation(model, group, limitsFor(model).output) > available)
-        throw Error(`The default ${group} reservation for ${model.id} exceeds the daily budget. Check limits and rates.`);
-    }
-  }
   return { daily, network };
 }
 
-// A reservation survives aborts, missing usage and restarts. Each call retains its own row.
+// Every admitted call counts against the rate limit. Spend is recorded when the call settles.
 export function createLimits(file: string, dailyCents: number, networkCents = 2) {
   if (!Number.isSafeInteger(dailyCents) || dailyCents < 0) throw new Error("Invalid daily budget");
   const budget = dailyCents * cent;
@@ -75,18 +58,16 @@ export function createLimits(file: string, dailyCents: number, networkCents = 2)
     const used = client ? clientSpend.get(client, day)!.n : 0;
     return Math.max(0, Math.min(available(day), networkBudget - used));
   }
-  const reserve = db.transaction(
+  const admit = db.transaction(
     (
       address: string,
       now: number,
-      micros: number,
-    ): Rejection | { followups: number; limitReason: QuotaReason; settle: (amount: number) => void } => {
-      if (!Number.isSafeInteger(micros) || micros < 1) throw Error("Invalid reservation");
+    ): Rejection | { followups: number; settle: (amount: number) => void } => {
       const day = now - (now % 86400);
       const minute = now - 59;
       prune.run(Math.min(day, minute));
       expire.run(minute);
-      if (micros > available(day)) return { reason: "budget", retry: day + 86400 - now };
+      if (available(day) <= 0) return { reason: "budget", retry: day + 86400 - now };
       newDay.run(day);
       const digest = (key: Uint8Array) => createHmac("sha256", key).update(address).digest("hex");
       const client = digest(salt.get(day)!.key);
@@ -94,18 +75,12 @@ export function createLimits(file: string, dailyCents: number, networkCents = 2)
       const previous = minute < day ? salt.get(day - 86400) : null;
       const today = networkBudget - clientSpend.get(client, day)!.n;
       const recent = demoCallsPerMinute - clientCount.get(client, previous ? digest(previous.key) : client, minute)!.n;
-      if (today < micros) return { reason: "day", retry: day + 86400 - now };
+      if (today <= 0) return { reason: "day", retry: day + 86400 - now };
       if (recent <= 0) return { reason: "minute", retry: 60 };
-      const { lastInsertRowid } = save.run(client, now, micros);
+      const { lastInsertRowid } = save.run(client, now, 0);
       let settled = false;
       return {
-        // Settlement can release most of the reservation before a summary is considered.
-        get followups() {
-          return Math.min(recent - 1, Math.floor(remaining(address, now) / micros));
-        },
-        get limitReason(): QuotaReason {
-          return available(day) < micros ? "budget" : remaining(address, now) < micros ? "day" : "minute";
-        },
+        followups: recent - 1,
         settle(amount) {
           if (settled || !Number.isFinite(amount) || amount < 0) return;
           // Exact micro-euro amounts such as 0.000123 may multiply to 123.00000000000001.
@@ -122,19 +97,18 @@ export function createLimits(file: string, dailyCents: number, networkCents = 2)
     remaining,
     networkBudget,
     close: () => db.close(),
-    take(client: string, now = Math.floor(Date.now() / 1000), micros = cent) {
+    take(client: string, now = Math.floor(Date.now() / 1000)) {
       if (total >= 6 || (active.get(client) ?? 0) >= 2) return { reason: "busy", retry: 5 };
-      const initial = reserve.immediate(client, now, micros);
+      const initial = admit.immediate(client, now);
       if ("reason" in initial) return initial;
       let current = initial;
       total++;
       active.set(client, (active.get(client) ?? 0) + 1);
       return {
         remainingFollowups: () => current.followups,
-        limitReason: () => current.limitReason,
         settle: (amount: number) => current.settle(amount),
         charge(time = Math.floor(Date.now() / 1000)) {
-          const next = reserve.immediate(client, time, micros);
+          const next = admit.immediate(client, time);
           if ("reason" in next) return next;
           current = next;
         },

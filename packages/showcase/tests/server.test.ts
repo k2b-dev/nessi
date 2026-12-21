@@ -10,6 +10,18 @@ import { chat } from "../server/chat";
 import { chatProvider } from "../execute";
 import { createLimits, demoBudgets, network } from "../server/limits";
 
+const pricedModels = (...ids: string[]) =>
+  JSON.stringify(ids.map(id => ({ id, name: id, rates: { input: 1, output: 2 } })));
+
+test("demo requires fallback rates for every model, even with cost reporting", () => {
+  const base = { BASE_URL: "https://example.test", CHAT_MODELS: pricedModels("chat"), COST_FIELD: "cost", COST_UNITS_PER_EUR: "1" };
+  for (const key of ["CHAT_MODELS", "DECISION_MODELS", "TRANSCRIPTION_MODELS"]) {
+    const models = JSON.stringify([{ id: "ok", name: "OK", rates: { input: 1, output: 1, second: 1 } }, { id: "missing", name: "Missing" }]);
+    expect(() => demoConfig({ ...base, [key]: models }, "fixture")).toThrow(key);
+  }
+  expect(() => demoConfig({ ...base, TRANSCRIPTION_MODELS: pricedModels("audio") }, "fixture")).toThrow("rates.second");
+});
+
 const now = 86400 * 10 + 500;
 function slot(limits: ReturnType<typeof createLimits>, address: string, time = now) {
   const result = limits.take(address, time);
@@ -31,7 +43,11 @@ test("two simultaneous requests occupy both slots, even across a minute boundary
 
 test("rolling minute spans midnight, daily spending resets at midnight", () => {
   const limits = createLimits(":memory:", 100);
-  for (let i = 0; i < 2; i++) slot(limits, "a", now + i * 60).release();
+  for (let i = 0; i < 2; i++) {
+    const call = slot(limits, "a", now + i * 60);
+    call.settle(0.01);
+    call.release();
+  }
   expect(limits.take("a", now + 1800)).toMatchObject({ reason: "day" });
   const midnight = 86400 * 11;
   for (let i = 0; i < demoCallsPerMinute; i++) {
@@ -45,12 +61,12 @@ test("rolling minute spans midnight, daily spending resets at midnight", () => {
   limits.close();
 });
 
-test("reservations survive a restart and apply across clients", () => {
+test("charges survive a restart and apply across clients", () => {
   const dir = mkdtempSync(tmpdir() + "/nessi-test-");
   try {
     const file = dir + "/quota.sqlite";
     const first = createLimits(file, 1);
-    slot(first, "one");
+    slot(first, "one").settle(0.01);
     first.close();
     const second = createLimits(file, 1);
     expect(second.take("two", now)).toMatchObject({ reason: "budget" });
@@ -136,6 +152,7 @@ test("preserve long context, hide thinking, and report only the last usage snaps
     .split("\n")
     .map((line) => JSON.parse(line));
   expect(events).toEqual([
+    { type: "activity", activity: "thinking" },
     { type: "text", text: "Hallo!\n" },
     {
       type: "done",
@@ -158,6 +175,11 @@ test("preserve long context, hide thinking, and report only the last usage snaps
       { role: "user", content: ["Hi"] },
     ],
   });
+  expect(limits.remaining("a")).toBe(10000);
+  const paid = limits.take("b");
+  if ("reason" in paid) throw Error(paid.reason);
+  paid.settle(0.01);
+  paid.release();
   const limited = await chat(request({}), "b", limits, demoGateway);
   expect(limited.status).toBe(429);
   expect(limited.headers.has("Retry-After")).toBe(true);
@@ -202,7 +224,7 @@ test("network quotas group IPv6 by /64 and normalize mapped IPv4", () => {
 
 import { wav } from "../execute";
 
-test("reject routing overrides, incompatible models and malformed PCM before reserving quota", async () => {
+test("reject routing overrides, incompatible models and malformed PCM before counting a call", async () => {
   const limits = createLimits(":memory:", 5);
   const access = demoGateway;
   for (const fields of [
@@ -259,7 +281,10 @@ test("a blocked JSON repair reports the actual quota and never makes a second mo
   const response = await chat(request({ kind: "structured" }), "a", limits, demoGateway, (_, id) =>
     mock(async function* (req) {
       calls++;
-      yield* jsonReply("{}")(req);
+      for await (const event of jsonReply("{}")(req)) {
+        if (event.type === "usage") event.usage.reportedCost = { amount: 0.015, currency: "EUR" };
+        yield event;
+      }
     })(id),
   );
   expect(await response.json()).toEqual({ type: "error", reason: "budget" });
@@ -270,38 +295,40 @@ test("a blocked JSON repair reports the actual quota and never makes a second mo
 test("follow-up calls consume the shared allowance and report the remaining budget", () => {
   const limits = createLimits(":memory:", 2);
   const a = slot(limits, "a", now);
+  a.settle(0.01);
   expect(limits.remaining("b", now)).toBe(10000);
   expect(a.charge(now)).toBeUndefined();
+  a.settle(0.012);
   expect(a.charge(now)).toMatchObject({ reason: "budget" });
   expect(limits.remaining("b", now)).toBe(0);
   a.release();
   limits.close();
 });
 
-test("follow-ups account for money held, settled and spent by concurrent requests", () => {
+test("concurrent calls can spend the last credit, then every follow-up is blocked", () => {
   const limits = createLimits(":memory:", 100, 2);
   try {
     const first = slot(limits, "a");
-    expect(first.remainingFollowups()).toBe(1);
+    expect(first.remainingFollowups()).toBe(demoCallsPerMinute - 1);
+    first.settle(0.019999);
     const other = slot(limits, "a");
-    expect(first.remainingFollowups()).toBe(0);
-    expect(first.limitReason()).toBe("day");
-    other.settle(0);
-    expect(first.remainingFollowups()).toBe(1);
     expect(first.charge(now)).toBeUndefined();
-    expect(first.remainingFollowups()).toBe(0);
+    expect(limits.remaining("a", now)).toBe(1);
+    other.settle(0.01);
+    first.settle(0.01);
+    expect(limits.remaining("a", now)).toBe(0);
     expect(first.charge(now)).toMatchObject({ reason: "day" });
+    expect(limits.remaining("b", now)).toBe(20000);
   } finally {
     limits.close();
   }
 });
 
-test("startup rejects empty daily limits and unaffordable default requests", () => {
-  expect(demoBudgets({}, catalog)).toEqual({ daily: 100, network: 2 });
+test("startup validates daily limits independently of model prices", () => {
+  expect(demoBudgets({})).toEqual({ daily: 100, network: 2 });
   for (const field of ["DAILY_CENTS", "NETWORK_DAILY_CENTS"]) {
-    expect(() => demoBudgets({ [field]: " " }, catalog)).toThrow(field);
-    const expensive = { ...catalog.chat[0], rates: { input: 2, output: 1 } };
-    expect(() => demoBudgets({ [field]: "1" }, { ...catalog, chat: [expensive] })).toThrow("reservation");
+    expect(() => demoBudgets({ [field]: " " })).toThrow(field);
+    expect(() => demoBudgets({ [field]: "1" })).not.toThrow();
   }
 });
 
@@ -362,7 +389,7 @@ test("compaction accepts only an explicit normal stream finish and charges the s
           yield { type: "block_start", kind: "text", blockId: "1", index: 0 };
           yield { type: "block_delta", blockId: "1", delta: "Summary" };
           yield { type: "block_end", blockId: "1", index: 0, block: { type: "text", text: "Summary" } };
-          yield { type: "usage", finishReason: reason, usage: { input: 7, output: 1, total: 8 } };
+          yield { type: "usage", finishReason: reason, usage: { input: 7, output: 1, total: 8, reportedCost: { amount: 0.01, currency: "EUR" } } };
         })(id),
     );
     const events = (await response.text()).trim().split("\n");
@@ -416,7 +443,7 @@ test("the agent separates text and settles each reported price across a tool cal
     mock(async function* (req) {
       if (++calls > 1) {
         for await (const event of jsonReply("Here is the result.")(req)) {
-          if (event.type === "usage") event.usage.cost = { amount: 0.0000415, currency: "EUR" };
+          if (event.type === "usage") event.usage.reportedCost = { amount: 0.0000415, currency: "EUR" };
           yield event;
         }
         return;
@@ -434,7 +461,7 @@ test("the agent separates text and settles each reported price across a tool cal
       yield {
         type: "usage",
         finishReason: "tool_use",
-        usage: { input: 4, output: 10, total: 14, cost: { amount: 0.000123, currency: "EUR" } },
+        usage: { input: 4, output: 10, total: 14, reportedCost: { amount: 0.000123, currency: "EUR" } },
       };
     })(id),
   );
@@ -443,6 +470,10 @@ test("the agent separates text and settles each reported price across a tool cal
     .split("\n")
     .map((line) => JSON.parse(line));
   expect(calls).toBe(2);
+  expect(events.slice(0, 2)).toEqual([
+    { type: "text", text: "Checking." },
+    { type: "activity", activity: "tool" },
+  ]);
   expect(
     events
       .filter((e) => e.type === "text")
@@ -452,8 +483,7 @@ test("the agent separates text and settles each reported price across a tool cal
   expect(events.at(-1).price.source).toBe("reported");
   expect(events.at(-1).price.amount).toBeCloseTo(0.0001645, 10);
   // 123 exact micro-euros plus 41.5 rounded up to 42.
-  expect(limits.take("b", undefined, 19836)).toMatchObject({ reason: "budget" });
-  expect(limits.take("b", undefined, 19835)).not.toHaveProperty("reason");
+  expect(limits.remaining("b")).toBe(19835);
   limits.close();
 });
 
@@ -495,8 +525,42 @@ test("the demo passes the selected language through to one multipart transcripti
   }
 });
 
+test("Whisper credentials and cost mapping stay on the transcription route", async () => {
+  const limits = createLimits(":memory:", 100);
+  const calls: string[] = [];
+  const endpoint = Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    fetch(req) {
+      calls.push(new URL(req.url).pathname + " " + req.headers.get("authorization"));
+      return Response.json({ text: "OK", usage: { seconds: 1, cost_details: { total_cost_excl_tax: 13 } } });
+    },
+  });
+  const base = { BASE_URL: endpoint.url.href + "chat", CHAT_MODELS: pricedModels("same"), TRANSCRIPTION_BASE_URL: endpoint.url.href + "voice/v1" };
+  try {
+    expect(() => demoConfig(base, "chat-only")).toThrow("TRANSCRIPTION");
+    const gateway = demoConfig({
+      ...base, TRANSCRIPTION_MODELS: '[{"id":"same","name":"Audio","rates":{"input":0,"output":0,"second":0.001}}]',
+      TRANSCRIPTION_API_KEY: "audio-only", TRANSCRIPTION_COST_FIELD: "cost_details.total_cost_excl_tax",
+      TRANSCRIPTION_COST_UNITS_PER_EUR: "1000000",
+    }, "chat-only");
+    expect(renderIndex("__DEMO_MODELS__", gateway.catalog)).not.toMatch(/audio-only|chat-only|127\.0\.0\.1/);
+    const response = await chat(new Request("https://demo.test/api/chat", {
+      method: "POST", body: new Int16Array(16000),
+      headers: { "Content-Type": "application/octet-stream", "X-Model": "same" },
+    }), "a", limits, gateway);
+    expect(JSON.parse((await response.text()).trim().split("\n").at(-1)!)).toMatchObject({
+      type: "done", price: { source: "reported", amount: 0.000013 }, calls: 1, seconds: 1,
+    });
+    expect(limits.remaining("a")).toBe(19987);
+    expect(calls).toEqual(["/voice/v1/audio/transcriptions Bearer audio-only"]);
+  } finally {
+    endpoint.stop(true);
+    limits.close();
+  }
+});
+
 test("the deployment chooses defaults and the server only calls the configured chat models", async () => {
-  const config = demoConfig({ BASE_URL: "https://other.test/v1", CHAT_MODELS: "org/new, second" }, "private");
+  const config = demoConfig({ BASE_URL: "https://other.test/v1", CHAT_MODELS: pricedModels("org/new", "second") }, "private");
   expect(config.catalog.chat.map((m) => m.id)).toEqual(["org/new", "second"]);
   expect(config.catalog.audio).toEqual([]);
   expect(config.catalog.decision).toEqual([]);
@@ -537,7 +601,7 @@ test.each([
   try {
     const config = demoConfig({
       BASE_URL: endpoint.url.href + "chat",
-      CHAT_MODELS: "shared-id",
+      CHAT_MODELS: pricedModels("shared-id"),
       COST_FIELD: "cost",
       COST_UNITS_PER_EUR: "1",
       DECISION_BASE_URL: endpoint.url.href + "decision/v1",
@@ -571,12 +635,12 @@ test("configured capabilities restrict requests and the page contains only publi
       CHAT_MODELS: JSON.stringify([
         {
           id: "plain",
-          name: "</script>$&",
+          name: "</script>$&", rates: { input: 1, output: 2 },
           limits: { tools: false, json: false, vision: false, window: 4096, modelWindow: 65536, output: 200 },
         },
       ]),
-      TRANSCRIPTION_MODELS: "voice",
-      DECISION_MODELS: "classify",
+      TRANSCRIPTION_MODELS: '[{"id":"voice","name":"Voice","rates":{"input":0,"output":0,"second":1}}]',
+      DECISION_MODELS: pricedModels("classify"),
     },
     "private",
   );
@@ -599,7 +663,7 @@ test("configured capabilities restrict requests and the page contains only publi
 });
 
 test("startup refuses missing, duplicated or invalid model settings", () => {
-  const base = { BASE_URL: "https://example.test/v1", CHAT_MODELS: "chat" };
+  const base = { BASE_URL: "https://example.test/v1", CHAT_MODELS: pricedModels("chat") };
   for (const overrides of [
     { BASE_URL: "" },
     { BASE_URL: "http://example.test/v1" },
@@ -616,13 +680,13 @@ test("startup refuses missing, duplicated or invalid model settings", () => {
     { TRANSCRIPTION_MODELS: '[{"id":"a","name":"A","reasoningEffort":"low"}]' },
     { TRANSCRIPTION_MODELS: "[bad" },
     { DECISION_MODELS: '[{"id":"a","name":"A","apiKey":"secret"}]' },
-    { DECISION_MODELS: "a", DECISION_BASE_URL: "https://other.test/v1" },
-    { DECISION_MODELS: "a", DECISION_API_KEY: "key" },
-    { DECISION_MODELS: "a", DECISION_BASE_URL: "http://other.test/v1", DECISION_API_KEY: "key" },
-    { DECISION_MODELS: "a", DECISION_BASE_URL: "https://other.test/v1", DECISION_API_KEY: "a\nb" },
+    { DECISION_MODELS: pricedModels("a"), DECISION_BASE_URL: "https://other.test/v1" },
+    { DECISION_MODELS: pricedModels("a"), DECISION_API_KEY: "key" },
+    { DECISION_MODELS: pricedModels("a"), DECISION_BASE_URL: "http://other.test/v1", DECISION_API_KEY: "key" },
+    { DECISION_MODELS: pricedModels("a"), DECISION_BASE_URL: "https://other.test/v1", DECISION_API_KEY: "a\nb" },
     { DECISION_BASE_URL: "https://other.test/v1", DECISION_API_KEY: "key" },
-    { DECISION_MODELS: "a", DECISION_COST_FIELD: "cost", DECISION_COST_UNITS_PER_EUR: "1000000" },
-    { DECISION_MODELS: "a", DECISION_BASE_URL: "https://other.test/v1", DECISION_API_KEY: "key", DECISION_COST_FIELD: "cost" },
+    { DECISION_MODELS: pricedModels("a"), DECISION_COST_FIELD: "cost", DECISION_COST_UNITS_PER_EUR: "1000000" },
+    { DECISION_MODELS: pricedModels("a"), DECISION_BASE_URL: "https://other.test/v1", DECISION_API_KEY: "key", DECISION_COST_FIELD: "cost" },
   ])
     expect(() => demoConfig({ ...base, ...overrides }, "unused")).toThrow();
 });
@@ -648,7 +712,7 @@ test("a usage footer cannot undo a token cutoff", async () => {
   }
 });
 
-test("enforce configured context windows before reserving quota", async () => {
+test("enforce configured context windows before counting a call", async () => {
   const limits = createLimits(":memory:", 1);
   const models = {
     ...catalog,
@@ -685,10 +749,12 @@ test("enforce configured context windows before reserving quota", async () => {
 test("canceling the response stops upstream work and frees the slot", async () => {
   const limits = createLimits(":memory:", 5);
   try {
+    const started = Promise.withResolvers<void>();
     const stopped = Promise.withResolvers<void>();
     const response = await chat(request({}), "client", limits, demoGateway, (_, id) =>
       mock(async function* (req) {
         const signal = req.signal!;
+        started.resolve();
         try {
           if (!signal.aborted)
             await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }));
@@ -698,6 +764,7 @@ test("canceling the response stops upstream work and frees the slot", async () =
         }
       })(id),
     );
+    await started.promise;
     await response.body!.cancel();
     await stopped.promise;
     await Bun.sleep(0);
@@ -709,12 +776,12 @@ test("canceling the response stops upstream work and frees the slot", async () =
 });
 
 test("allow local development and reject unusable credentials at startup", () => {
-  const env = { BASE_URL: "http://127.0.0.1:8080/v1", CHAT_MODELS: "one" };
+  const env = { BASE_URL: "http://127.0.0.1:8080/v1", CHAT_MODELS: pricedModels("one") };
   expect(demoConfig(env, "key\n").access.apiKey).toBe("key");
   for (const key of ["", "  ", "first\nsecond"]) expect(() => demoConfig(env, key)).toThrow("API_KEY");
 });
 
-test("missing usage is unavailable instead of a zero price", async () => {
+test("missing usage gets estimated counts without inventing a price", async () => {
   const limits = createLimits(":memory:", 1);
   try {
     const response = await chat(request({}), "a", limits, demoGateway, (_, id) =>
@@ -726,8 +793,9 @@ test("missing usage is unavailable instead of a zero price", async () => {
     );
     const done = JSON.parse((await response.text()).trim().split("\n").at(-1)!);
     expect(done.type).toBe("done");
-    expect(done).not.toHaveProperty("input");
-    expect(done).not.toHaveProperty("total");
+    expect(done.input).toBeGreaterThan(0);
+    expect(done.output).toBe(2);
+    expect(done).not.toHaveProperty("price");
   } finally {
     limits.close();
   }
@@ -781,22 +849,16 @@ test("rebuild the original dictation WAV from the PCM payload", async () => {
 });
 
 import { Database } from "bun:sqlite";
-import { reservation } from "../server/limits";
-
-test("reconcile a reservation once, track per-network spending and never release an uncertain cost", () => {
+test("settle once and keep unknown costs out of spending", () => {
   const limits = createLimits(":memory:", 1);
   try {
     const first = slot(limits, "a");
-    expect(limits.take("b", now, 1)).toMatchObject({ reason: "budget" });
+    expect(limits.remaining("b", now)).toBe(10000);
     first.settle(0.000125);
     first.settle(0);
     first.release();
+    slot(limits, "b").release();
     expect(limits.remaining("a", now)).toBe(9875);
-    expect(limits.take("b", now, 9876)).toMatchObject({ reason: "budget" });
-    const second = limits.take("b", now, 9875);
-    if ("reason" in second) throw Error(second.reason);
-    second.release();
-    expect(limits.take("a", now, 1)).toMatchObject({ reason: "budget" });
   } finally {
     limits.close();
   }
@@ -816,40 +878,29 @@ test("migrate historical one-cent calls in place and preserve settlements throug
     a.release();
     first.close();
     const second = createLimits(file, 2);
-    expect(second.take("b", now, 9501)).toMatchObject({ reason: "budget" });
-    expect(second.take("b", now, 9500)).not.toHaveProperty("reason");
+    expect(second.remaining("b", now)).toBe(9500);
     second.close();
   } finally {
     rmSync(dir, { recursive: true });
   }
 });
 
-test("concurrent calls settle against their own reservation and their original UTC day", () => {
+test("concurrent calls settle against their own row and their original UTC day", () => {
   const limits = createLimits(":memory:", 1);
   const midnight = 86400 * 11;
   try {
-    const a = limits.take("a", midnight - 1, 3000),
-      b = limits.take("b", midnight - 1, 7000);
+    const a = limits.take("a", midnight - 1),
+      b = limits.take("b", midnight - 1);
     if ("reason" in a || "reason" in b) throw Error();
     b.settle(0);
     const next = slot(limits, "c", midnight);
     a.settle(0.012);
-    expect(limits.remaining("d", midnight)).toBe(0);
+    expect(limits.remaining("d", midnight)).toBe(10000);
     next.settle(0.0001);
-    expect(limits.take("d", midnight, 9900)).not.toHaveProperty("reason");
+    expect(limits.remaining("d", midnight)).toBe(9900);
   } finally {
     limits.close();
   }
-});
-
-test("reserve from the configured window, highest input rate, output cap and audio duration", () => {
-  expect(reservation(catalog.chat[0], "chat", 40)).toBe(10000);
-  expect(reservation({ ...catalog.chat[0], rates: { input: 1, output: 4, cacheWrite: 2 } }, "chat", 40)).toBe(
-    8192 * 2 + 160,
-  );
-  expect(
-    reservation({ ...catalog.audio[0], rates: { input: 0, output: 0, second: 0.005 } }, "audio", 40),
-  ).toBe(150000);
 });
 
 test("charge the last snapshot for each schema attempt and combine reported and estimated prices", async () => {
@@ -865,11 +916,11 @@ test("charge the last snapshot for each schema attempt and combine reported and 
         calls++;
         yield {
           type: "usage",
-          usage: { input: 4, output: 2, total: 6, cost: { amount: 1, currency: "EUR" } },
+          usage: { input: 4, output: 2, total: 6, reportedCost: { amount: 1, currency: "EUR" } },
         };
         const value = calls === 1 ? "{}" : '{"title":"OK","summary":"Hello"}';
         for await (const event of jsonReply(value)(req)) {
-          if (event.type === "usage" && calls === 1) event.usage.cost = { amount: 0.0001, currency: "EUR" };
+          if (event.type === "usage" && calls === 1) event.usage.reportedCost = { amount: 0.0001, currency: "EUR" };
           yield event;
         }
       })(id),
@@ -879,15 +930,14 @@ test("charge the last snapshot for each schema attempt and combine reported and 
     expect(done.price.source).toBe("mixed");
     expect(done.price.amount).toBeCloseTo(0.000114, 10);
     expect(limits.remaining("a")).toBe(9886);
-    expect(limits.take("b", undefined, 9887)).toMatchObject({ reason: "budget" });
-    expect(limits.take("b", undefined, 9886)).not.toHaveProperty("reason");
+    expect(limits.remaining("b")).toBe(9886);
   } finally {
     limits.close();
   }
 });
 
 test("optional cost mapping validates configuration and stays out of the public model list", () => {
-  const env = { BASE_URL: "https://example.test/v1", CHAT_MODELS: "one" };
+  const env = { BASE_URL: "https://example.test/v1", CHAT_MODELS: pricedModels("one") };
   const mapping = { COST_FIELD: "billing.amount", COST_UNITS_PER_EUR: "1000000" };
   const config = demoConfig({ ...env, ...mapping }, "unused");
   expect(config.access.readCost?.({ billing: { amount: 126 } })).toEqual({
@@ -959,9 +1009,9 @@ test("chat and compaction send each model's configured reasoning effort to the g
       {
         BASE_URL: endpoint.url.href,
         CHAT_MODELS: JSON.stringify([
-          { id: "vision", name: "Vision", reasoningEffort: "low" },
-          { id: "text", name: "Text", reasoningEffort: "minimal" },
-          { id: "plain", name: "Default" },
+          { id: "vision", name: "Vision", rates: { input: 1, output: 2 }, reasoningEffort: "low" },
+          { id: "text", name: "Text", rates: { input: 1, output: 2 }, reasoningEffort: "minimal" },
+          { id: "plain", name: "Default", rates: { input: 1, output: 2 } },
         ]),
       },
       "unused",
@@ -1049,11 +1099,11 @@ test("reject malformed tool history and never execute submitted calls", async ()
     })(id),
   );
   expect(await response.text()).toContain('"calls":1');
-  expect(limits.remaining("a")).toBe(10000);
+  expect(limits.remaining("a")).toBe(20000);
   limits.close();
 });
 
-test.each([[1, 2], [2, 1]])("reserve the last daily call for the answer at %i shared and %i network cents", async (daily, network) => {
+test.each([[1, 2], [2, 1]])("allow summary and tools while there is credit at %i shared and %i network cents", async (daily, network) => {
   const limits = createLimits(":memory:", daily, network);
   const calls: string[] = [];
   const response = await chat(
@@ -1069,8 +1119,8 @@ test.each([[1, 2], [2, 1]])("reserve the last daily call for the answer at %i sh
   );
   const body = await response.text();
   expect(body).toContain('"type":"done"');
-  expect(body).toContain('"toolsLimited":true');
-  expect(calls).toEqual(["vision"]);
+  expect(body).not.toContain('"toolsLimited":true');
+  expect(calls).toEqual(["text", "vision"]);
   limits.close();
 });
 
@@ -1207,7 +1257,7 @@ test.each([true, false])("an in-task summary reports its own cost and tool bound
   } else {
     expect(result).toMatchObject({ type: "done", calls: 4, price: null, compaction: { applied: false } });
     if (result?.type === "done") expect(result.compaction).not.toHaveProperty("price");
-    expect(limits.remaining("a")).toBe(988750);
+    expect(limits.remaining("a")).toBe(997966);
   }
   limits.close();
 });
@@ -1296,18 +1346,18 @@ test.each([10, 9, 5, 4, 1])(
   },
 );
 
-test("network reservations share a daily budget across requests and reconcile every step", () => {
+test("network calls share a daily budget across requests and reconcile every step", () => {
   const limits = createLimits(":memory:", 100);
   try {
     expect(limits.remaining("a", now)).toBe(20000);
-    const first = limits.take("a", now, 15000);
+    const first = limits.take("a", now);
     if ("reason" in first) throw Error(first.reason);
-    expect(limits.take("a", now, 5001)).toMatchObject({ reason: "day" });
+    expect(limits.remaining("a", now)).toBe(20000);
     first.settle(0.000123);
     expect(limits.remaining("a", now)).toBe(19877);
     expect(first.charge(now)).toBeUndefined();
     first.settle(0.006);
-    expect(first.charge(now)).toMatchObject({ reason: "day" });
+    expect(first.charge(now)).toBeUndefined();
     expect(limits.remaining("a", now)).toBe(13877);
     expect(limits.remaining("b", now)).toBe(20000);
     first.release();
@@ -1329,6 +1379,7 @@ test("the browser can decline a live JavaScript call and the model receives exac
   const controller = new AbortController();
   let calls = 0;
   let received = "";
+  const finishArgs = Promise.withResolvers<void>();
   try {
     const response = await chat(
       request({ kind: "agent", context: { ...config, model: "vision", discovery: false, javascript: true, automatic: false } },
@@ -1339,12 +1390,20 @@ test("the browser can decline a live JavaScript call and the model receives exac
           return yield* jsonReply("Declined")(req);
         }
         const call = { id: "js", name: "run_javascript", args: { code: "return 42" } };
+        expect(req.toolArgsPreview).toBe(true);
+        for (const delta of ['{"code":"return ', '42"}']) {
+          yield { type: "tool_args_delta", callId: call.id, name: call.name, delta };
+        }
+        await finishArgs.promise;
         yield { type: "block_start", kind: "tool_call", blockId: "js", index: 0, callId: call.id, name: call.name };
         yield { type: "block_end", blockId: "js", index: 0, block: { type: "tool_call", ...call } };
         yield { type: "usage", finishReason: "tool_use", usage: { input: 1, output: 2, total: 3 } };
       })(id),
     );
     const reader = response.body!.pipeThrough(new TextDecoderStream()).getReader();
+    // Signal writing before the full call exists, once, with no argument fragments.
+    expect(JSON.parse((await reader.read()).value!)).toEqual({ type: "activity", activity: "javascript" });
+    finishArgs.resolve();
     const first = chunkSchema.parse(JSON.parse((await reader.read()).value!));
     if (first.type !== "javascript") throw Error("Expected an approval request");
     expect(first.code).toBe("return 42");
@@ -1366,6 +1425,7 @@ test("the browser can decline a live JavaScript call and the model receives exac
     expect(output).toContain('"calls":2');
     expect(calls).toBe(2);
   } finally {
+    finishArgs.resolve();
     controller.abort();
     limits.close();
   }
@@ -1388,7 +1448,9 @@ test("tool discovery loads only authorized tools and restores them in the next r
           yield { type: "usage", finishReason: "tool_use", usage: { input: 1, output: 2, total: 3 } };
         })(id),
       );
-    const first = chunkSchema.parse(JSON.parse((await (await run({})).text()).split("\n")[0]));
+    const [status, tool] = (await (await run({})).text()).split("\n");
+    expect(JSON.parse(status)).toEqual({ type: "activity", activity: "tool" });
+    const first = chunkSchema.parse(JSON.parse(tool));
     if (first.type !== "tool") throw Error("Missing load result");
     expect(first.tool.error).toBe(false);
     const history = [{ question: "q", answer: "a", tools: [first.tool] }];
@@ -1474,4 +1536,41 @@ test("an empty final answer at the minute cap explains the limit", async () => {
     limits.close();
     jest.useRealTimers();
   }
+});
+
+test("a dispatched timeout before the first token charges input once, preflight failures stay unpriced", async () => {
+  jest.setSystemTime(new Date(now * 1000));
+  const limits = createLimits(":memory:", 100, 2);
+  const gateway = {
+    ...demoGateway,
+    catalog: { ...catalog, chat: [{ ...catalog.chat[0], rates: { input: 1, output: 100 } }] },
+  };
+  try {
+    for (const dispatched of [false, true]) {
+      const response = await chat(request({ prompt: "word".repeat(300) }), "a", limits, gateway, (_, id) =>
+        mock(async function* (req) {
+          if (dispatched) req.onTransport?.({ startedAt: now * 1000 });
+          yield { type: "issue", issue: { kind: "timeout", scope: "provider_first_byte", retryable: true, message: "timeout" } };
+        })(id),
+      );
+      expect(await response.text()).toContain('"type":"error"');
+      const spent = 20000 - limits.remaining("a", now);
+      if (!dispatched) expect(spent).toBe(0);
+      else {
+        expect(spent).toBeGreaterThanOrEqual(300);
+        expect(spent).toBeLessThan(600);
+      }
+    }
+  } finally {
+    limits.close();
+    jest.useRealTimers();
+  }
+});
+
+test("the preview CSP only allows its guarded bootstrap to start from markup", async () => {
+  const html = await Bun.file(new URL("../public/preview.html", import.meta.url)).text();
+  const bootstrap = html.split("<script>")[1]!.split("</script>")[0]!;
+  const hash = new Bun.CryptoHasher("sha256").update(bootstrap).digest("base64");
+  expect(html).toContain(`frame-src 'none'; script-src 'sha256-${hash}' 'unsafe-eval';`);
+  expect(bootstrap).toContain("parent !== top");
 });

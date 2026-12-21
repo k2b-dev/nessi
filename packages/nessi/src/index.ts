@@ -59,6 +59,7 @@ export type {
   ToolStreamIssueReason,
   ToolHistoricalResultIssue,
   Usage,
+  Cost,
   UsageCost,
   CostReader,
   // Tools
@@ -91,3 +92,6 @@ export type {
   CompactEvent,
   CompactLoop,
 } from "./types.js";
+
+export { estimateCost, RequestBlockedError, RequestHookError, withRequestHooks } from "./ai/index.js";
+export type { Pricing, UsageEstimate, RequestHooks, BeforeRequestResult, BeforeRequestContext, AfterRequestContext, RequestKind, ProviderInfo } from "./ai/index.js";

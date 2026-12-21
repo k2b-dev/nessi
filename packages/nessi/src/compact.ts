@@ -1,3 +1,5 @@
+import { RequestBlockedError } from "./ai/hooks.js";
+import { ProviderError, rejectedBeforeGeneration } from "./ai/shared/errors.js";
 import type {
   CompactEvent,
   CompactContext,
@@ -149,6 +151,7 @@ export async function* runCompaction(
   reports: CompactionReport[],
   end: number,
   limit?: number,
+  hooks?: CompactOptions["hooks"],
 ): AsyncGenerator<Extract<CompactEvent, { type: "compaction_start" | "compaction_end" }>, boolean> {
   const { signal, loopId, agentId, reason, focus } = ctx;
   signal.throwIfAborted();
@@ -190,7 +193,7 @@ export async function* runCompaction(
       (usage) => {
         report.usage = usage;
       },
-      true,
+      true, hooks, { kind: "compaction", agentId, loopId },
     );
     const text = result.message.content
       .filter((block) => block.type === "text")
@@ -217,6 +220,11 @@ export async function* runCompaction(
     await store.append(summary, { kind: "summary", seq: through, ...(retained.length ? { retained } : {}) });
     summaryText = text;
     report.applied = true;
+  } catch (error) {
+    if (error instanceof RequestBlockedError) report.requested = false;
+    if (!report.usage && error instanceof ProviderError &&
+        (error.kind === "invalid_request" || rejectedBeforeGeneration(error))) report.rejected = true;
+    throw error;
   } finally {
     reports.push(report);
     yield { type: "compaction_end", loopId, agentId, summary: summaryText, ...report };
@@ -227,7 +235,8 @@ export async function* runCompaction(
 /**
  * Run compaction as a loop-style operation whose events consumers iterate.
  */
-export const compact = (options: CompactOptions): CompactLoop => {
+export function compact<TMeta = unknown>(options: CompactOptions<TMeta>): CompactLoop<TMeta>;
+export function compact(options: CompactOptions): CompactLoop {
   const {
     agentId = "main",
     loopId: requestedLoopId,
@@ -303,7 +312,7 @@ export const compact = (options: CompactOptions): CompactLoop => {
         store,
         reports,
         prefixEnd(entries, loopId, keepRecentRatio * (provider.contextWindow ?? 0), maxToolResultChars),
-        maxToolResultChars,
+        maxToolResultChars, options.hooks,
       );
       if (!applied) {
         yield {
@@ -326,6 +335,11 @@ export const compact = (options: CompactOptions): CompactLoop => {
         result: mkResult(true, entriesBefore, entriesAfter),
       };
     } catch (err) {
+      if (err instanceof RequestBlockedError) {
+        yield { type: "loop_end", ...eventFields, reason: "blocked", meta: err.meta,
+          result: mkResult(false, entriesBefore, entriesBefore) };
+        return;
+      }
       const message = toErrorMessage(err);
       yield {
         type: "issue",

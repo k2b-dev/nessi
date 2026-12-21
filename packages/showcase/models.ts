@@ -94,7 +94,7 @@ export const javascriptInput = z.strictObject({
   code: z
     .string()
     .min(1)
-    .max(6000)
+    .max(16000)
     .regex(/^[^\u202a-\u202e\u2066-\u2069\u0000]+$/),
 });
 export const javascriptResult = z.discriminatedUnion("ok", [
@@ -315,7 +315,10 @@ export type Stats = z.infer<typeof stats>;
 const quotaReasons = ["minute", "day", "budget"] as const;
 export type QuotaReason = (typeof quotaReasons)[number];
 export const scores = z.array(z.object({ name: z.string(), probability: z.number().min(0).max(1) })).min(1);
+const activity = z.enum(["thinking", "tool", "javascript"]);
+export type Activity = z.infer<typeof activity>;
 export const chunkSchema = z.discriminatedUnion("type", [
+  z.strictObject({ type: z.literal("activity"), activity }),
   z.object({ type: z.literal("text"), text: z.string() }),
   javascriptInput.extend({ type: z.literal("javascript"), id: z.uuid() }),
   z.object({ type: z.literal("tool"), tool: toolRecord }),
@@ -346,7 +349,11 @@ export function systemFor(run: Pick<Run, "kind" | "systemPrompt" | "compact" | "
       "Find missing tools with search_tools. An empty query lists the full catalog. " +
         "Use load_tools to load the relevant matches together. Reuse tools that are already loaded.",
     );
-  if (cfg?.javascript) instructions.push("Pass values from previous tool results into code as literals. Never retry denied code.");
+  if (cfg?.javascript)
+    instructions.push(
+      "When asked to build an interactive experience, use tools to show a working HTML preview in chat. Only paste source code if requested.",
+      "Pass values from previous tool results into code as literals. Never retry denied code.",
+    );
   return instructions.join("\n");
 }
 export function estimateTokens(text: string) {

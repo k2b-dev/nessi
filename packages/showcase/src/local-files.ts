@@ -1,3 +1,4 @@
+import { z } from "zod";
 import { fileInput, type Chart } from "../models";
 
 export type LocalFile = {
@@ -7,7 +8,22 @@ export type LocalFile = {
   columns?: string[];
   sheets?: string[];
 };
+export const previewSource = z.strictObject({
+  title: z.string().trim().min(1).max(100).regex(/^[^\x00-\x1f\u202a-\u202e\u2066-\u2069]+$/),
+  html: z.string().max(65536),
+  css: z.string().max(65536).default(""),
+  js: z.string().max(65536).default(""),
+}).refine(({ html, css, js }) => !!(html.trim() || js.trim()) && html.length + css.length + js.length <= 65536);
+export type PreviewSource = z.infer<typeof previewSource>;
+export const savedPreview = z.object({
+  kind: z.literal("preview"),
+  source: previewSource,
+  tool: z.int().nonnegative(),
+  position: z.int().nonnegative(),
+});
+export type SavedPreview = z.infer<typeof savedPreview>;
 export type Output =
+  | { kind: "preview"; source: PreviewSource }
   | { kind: "chart"; chart: Chart }
   | { kind: "diff"; before: string; after: string }
   | { kind: "file"; id: string; name: string }

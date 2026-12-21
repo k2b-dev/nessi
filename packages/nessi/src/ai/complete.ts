@@ -5,6 +5,8 @@ import type {
   Provider,
   Usage,
 } from "./types.js";
+import { chatRequest } from "./chat-request.js";
+import type { RequestHooks, RequestScope } from "./hooks.js";
 import { ProviderError } from "./shared/errors.js";
 import { appendAssistantContentBlock, buildAssistantMessageFromContent } from "./shared/messages.js";
 
@@ -14,22 +16,25 @@ import { appendAssistantContentBlock, buildAssistantMessageFromContent } from ".
  */
 export const complete = (
   /** `name`, when given, is recorded as the message's producer. */
-  provider: Pick<Provider, "model" | "stream"> & { name?: string },
+  provider: Pick<Provider, "model" | "stream" | "pricing"> & { name?: string },
   request: GenerateRequest,
-): Promise<GenerateResult> => collectCompletion(provider, request);
+  hooks?: RequestHooks<GenerateRequest>,
+): Promise<GenerateResult> => collectCompletion(provider, request, undefined, false, hooks);
 
 export async function collectCompletion(
-  provider: Pick<Provider, "model" | "stream"> & { name?: string },
+  provider: Pick<Provider, "model" | "stream" | "pricing"> & { name?: string },
   request: GenerateRequest,
   onUsage?: (usage: Usage) => void,
   requireFinish = false,
+  hooks?: RequestHooks<GenerateRequest>,
+  scope: RequestScope = { kind: "chat" },
 ): Promise<GenerateResult> {
   let usage: Usage | undefined;
   let finishReason: GenerateResult["finishReason"] | undefined;
   const content: AssistantContentBlock[] = [];
   let malformed: string | undefined;
 
-  for await (const event of provider.stream(request)) {
+  for await (const event of chatRequest(provider, request, hooks, scope, onUsage)) {
     switch (event.type) {
       // Previews are display-only; only block_end contributes to the result.
       case "tool_args_delta":
@@ -61,7 +66,6 @@ export async function collectCompletion(
       }
       case "usage":
         usage = event.usage;
-        onUsage?.(usage);
         finishReason = event.finishReason ?? finishReason;
         break;
     }

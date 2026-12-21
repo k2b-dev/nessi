@@ -1,7 +1,8 @@
 # @k2b/nessi
 
 Minimal agent loop and provider adapters for TypeScript.
-See [Upgrading from 3.0](#upgrading-from-30) for the Nessi 4 context API
+See [Upgrading from 4.x](#upgrading-from-4x) for pricing and hooks,
+[Upgrading from 3.0](#upgrading-from-30) for the Nessi 4 context API
 and [Upgrading from 2.x](#upgrading-from-2x) for earlier changes.
 Try the [Playground](https://nessi.k2b.dev/).
 
@@ -45,6 +46,36 @@ catalog. The default chat settings work with `qwen4-35b-a3b`. Set
 `compat: { structuredOutput: "response_format" }` for models that support
 JSON Schema. For Clef Flash, see [decision models](#decision-models).
 Keep credentials on the server.
+
+### Model discovery
+
+To populate a model picker before the user selects a model, call `listModels`
+with the gateway connection. An existing adapter can reuse its credentials.
+
+```ts
+import { listModels } from "@k2b/nessi/ai";
+
+const models = await listModels({
+  baseURL: "https://openrouter.ai/api/v1",
+  apiKey: process.env.OPENROUTER_API_KEY,
+});
+const available = await router.listModels({ timeoutMs: 5_000 });
+```
+
+All built-in adapters request the gateway's full OpenAI-compatible `/models`
+catalog. This also works with Gemini's OpenAI-compatible base URL. A gateway
+may expose models that cannot serve the selected task. Each entry has an `id`.
+Nessi includes `label`, `kind`, `contextWindow` and `outputTokenLimit` when
+the provider reports them. Custom providers can omit `listModels`.
+Entries without usable IDs are skipped. A nonempty page without a single
+valid entry raises a provider error.
+
+For Anthropic, pass `format: "anthropic"` and a base URL ending in `/v1`.
+Nessi follows the pages automatically. For Ollama, pass `format: "ollama"`
+and the server root to read `/api/tags`. Both formats support custom `headers`.
+The default timeout covers all pages and expires after 10 seconds.
+Check `ProviderError.status` for HTTP failures such as 401 or 403 and
+`ProviderError.kind` for a timeout. Aborting via `signal` throws its reason.
 
 ## Quick start
 
@@ -128,6 +159,10 @@ tell them apart without comparing text: `malformed_tool_call`, `unknown_tool`,
 `approval_denied`, `timeout`, and, for calls without a stored result,
 `not_run` or `not_returned`.
 
+For invalid input, the model gets a short list of failing paths, received types
+and the expected field schemas when they fit. The `issue` event keeps the full
+Zod error for diagnostics. The tool result omits the original arguments.
+
 A call can stay without a result, for example after an abort or a crash. The
 store keeps it that way, and every provider request answers it with an error
 result: `not_run` when its response ended before calls could run (`stopReason`
@@ -171,6 +206,10 @@ already started calls. Resolve only after committing. Respect the session's
 write lease and preserve concurrent updates to sibling calls. A crash between
 that write and the actual effect still leaves an uncertain outcome. Reconcile
 it with the application before repeating a non-idempotent operation.
+
+Use `needsApproval` to ask before a server tool starts. By the time it calls
+`ctx.requestApproval` or `ctx.requestClientTool`, it may have changed state.
+A saved answer to either request cannot make that callback safe to replay.
 
 For live approvals, echo both `turnId` and `callId` from the open
 `tool_action_request`. Nessi ignores early or stale live approvals. After an
@@ -471,25 +510,121 @@ Keep the last `usage` snapshot per request. `input` already includes
 breakdown means the endpoint did not supply a usable count. Avoid adding
 these fields to the totals a second time.
 
-If your gateway reports a price, pass a synchronous `readCost` function
-to `openAICompatible`, `systemOneDecision`, or `openAICompatibleTranscription`.
-It receives the raw `usage` object for each snapshot. For a gateway that
-reports euro cents in `usage.amount_cents`, use this mapping.
+**Nessi tracks usage and estimates costs. Your application decides when to stop.**
+
+Configure the provider once. This example prices input and output in euros per
+million tokens. The gateway also returns a separate amount in cents.
 
 ```ts
-import type { CostReader } from "@k2b/nessi/ai";
+import { estimateCost, openAICompatible } from "@k2b/nessi/ai";
 
-const readCost: CostReader = (usage) =>
-  typeof usage.amount_cents === "number"
-    ? { amount: usage.amount_cents / 100, currency: "EUR" }
-    : undefined;
+const provider = openAICompatible({
+  name: "gateway", model: process.env.MODEL!,
+  baseURL: process.env.BASE_URL!, apiKey: process.env.API_KEY,
+  pricing: {
+    currency: "EUR", inputPerMillion: 1, outputPerMillion: 4,
+    cacheReadPerMillion: 0.1, cacheWritePerMillion: 1.25,
+  },
+  readCost: raw => typeof raw.amount_cents === "number"
+    ? { amount: raw.amount_cents / 100, currency: "EUR" }
+    : undefined,
+});
+
+estimateCost(provider, { input: 10_000, cacheReadRatio: 0.8, output: 500 });
+// { amount: 0.0048, currency: "EUR" }
+estimateCost({ currency: "EUR", audioPerSecond: 0.001 }, { audioSeconds: 30 });
+// { amount: 0.03, currency: "EUR" }
 ```
 
-Chat and decision results expose `usage.cost`. File transcription exposes
-`result.cost` directly. Zero is a valid amount. A missing or invalid amount,
-a blank currency, or a reader that throws leaves the price unknown.
-Loop aggregates include a price only when all model requests report one in the same
-currency. The application owns the field mapping, units, and any rates used for estimates.
+- `estimateCost(provider | pricing, usage)` returns a `Cost` or `undefined`.
+  Give token counts for both input and output. Explicit `cacheRead` takes
+  precedence over `cacheReadRatio` (0 through 1). Cache rates default to the
+  input rate. Inconsistent counts or missing rates leave the estimate unknown.
+- `usage.cost` applies your prices to the latest consumption.
+  `usage.reportedCost` comes from your synchronous `readCost(rawUsage)`
+  mapping. Each has an `amount` and a `currency`. They can use different
+  units. Choose one for each ledger and keep zero as a valid price.
+  A missing value, invalid amount or reader exception leaves the charge unknown.
+- Chat, structured output, summaries, System One and both transcription
+  adapters use the same fields. Aggregates sum each price independently.
+  A sum requires coverage of every request in a single currency.
+- Nessi estimates spending on a best-effort basis. With pricing or hooks
+  enabled, a chat stream without usable counts can yield approximate usage
+  marked `estimated: true`. If a timeout or cancellation occurs before the
+  first token, Nessi estimates the input alone when the transport reports
+  dispatch without a known connection failure or HTTP rejection. This can
+  overstate or understate the actual charge. Empty rejections such as HTTP
+  429 or 503, local validation failures and connection refusals preserve
+  earlier prices. A failure with uncertain consumption, such as a connection
+  reset without usage, makes aggregate prices unavailable.
+- File transcription marks a caller-supplied duration as estimated when
+  the gateway omits duration or an upload is cancelled after dispatch.
+  Interrupted live transcription uses the
+  samples sent so far and marks that usage as estimated.
+  Use the gateway's spending controls for a hard cap.
+
+### Request hooks
+
+Provide `hooks` on the adapter, `nessi()`, `compact()` or `structured()`.
+For a single completion, use `complete(provider, request, hooks)`. For a custom
+chat adapter use `withRequestHooks(provider, hooks, pricing)`.
+
+```ts
+import { memoryStore, nessi, type ProviderRequest, type RequestHooks } from "@k2b/nessi";
+
+const hooks: RequestHooks<ProviderRequest, { policy: string }> = {
+  beforeRequest({ request }) {
+    if (request.messages.length > 100) {
+      return { action: "stop", meta: { policy: "message_limit" } };
+    }
+    return { action: "continue", request: { ...request, temperature: 0 } };
+  },
+  afterRequest({ requestId, status, usage }) {
+    console.log(requestId, status, usage?.cost, usage?.reportedCost);
+  },
+};
+const run = nessi({ provider, hooks, store: memoryStore(), input: "Hello" });
+for await (const event of run) {
+  if (event.type === "loop_end" && event.reason === "blocked") {
+    console.log(event.meta?.policy);
+  }
+}
+```
+
+Both callbacks can be async. Return nothing from `beforeRequest` to keep the
+request. A replacement keeps the original cancellation signal. For decisions,
+retain the same `questions` object so the answer type still matches.
+A stop prevents dispatch. Agent and compaction loops emit `loop_end` with
+`reason: "blocked"` and your optional `meta`. An open turn also closes with
+`message.stopReason: "blocked"`. Direct calls, structured output
+and provider streams throw `RequestBlockedError` with the same metadata.
+
+The callback receives `requestId`, `request`, `provider` (name, model, pricing),
+`signal` and `kind` (`chat`, `structured`, `compaction`, `decision`,
+`transcription` or `live-transcription`). Loop requests also carry
+`loopId`, and where applicable `agentId` and `turnId`. Request bodies may
+contain sensitive data. Avoid logging them.
+
+Nessi awaits `afterRequest` once for each entered hook scope, including a stop
+or early stream close. It adds `status` (`completed`, `failed`, `aborted`,
+`blocked`), `durationMs`, and, when available, `firstTokenMs`, `usage`,
+`error` or `meta`. Callback failures surface as `RequestHookError` unless an
+earlier failure, cancellation, or stop already determines the outcome.
+Use `signal` for cancellable policy checks and bound the time spent on
+settlement. A hook that never resolves can delay cancellation indefinitely.
+
+The loop's before hook runs first, followed by the provider's. After hooks
+run in reverse order. A summary or schema repair gets its own request ID.
+Record costs at one layer only. For example, check the daily balance before
+each provider call and book the final usage once by `requestId`. In-flight
+requests can overshoot the limit. The next check can stop the run.
+
+## Upgrading from 4.x
+
+Read provider charges from `usage.reportedCost`. File transcription moves
+`result.cost` to `result.usage?.reportedCost`. Reserve `usage.cost` for the
+price calculated from your rates. Handle `blocked` when switching on loop
+end reasons, and keep historical usage in its original units.
 
 ## Upgrading from 1.3.x
 
@@ -845,8 +980,10 @@ for automatic detection. Optional `prompt` supplies vocabulary or context
 when supported by the model. File formats, size limits and optional parameter
 support depend on the service; Nessi does not convert or split audio.
 
-The result is `{ text: string }`, including an empty string for an empty
-transcript. HTTP, connection and malformed-response errors reject the promise.
+The result is `{ text: string, usage?: Usage }`. An empty transcript yields an
+empty string. For per-second prices, provide `pricing: { currency, audioPerSecond }`
+and optionally pass `audioSeconds` with the file. The gateway duration takes
+precedence over that hint. HTTP, connection and malformed-response errors reject the promise.
 Pass `signal` for cancellation or a timeout; cancellation preserves the signal's
 reason. There are no automatic retries or default timeout.
 
@@ -884,7 +1021,8 @@ for await (const event of speech.stream({ audio: microphoneChunks, signal })) {
 (`Int16Array` or `Uint8Array`) at 16 kHz (`speech.sampleRate`). Send chunks as
 they are recorded; the transcript is finished when the iterable ends.
 `delta` events carry new text to append, and the final `done` event carries the
-complete transcript, the duration of the sent audio and token usage. Nessi does
+complete transcript, the duration of the sent audio and usage. Nessi measures
+`usage.audioSeconds` from the samples sent to the server. Nessi does
 not resample audio. In a browser, an `AudioContext` created with
 `{ sampleRate: 16000 }` records at the right rate.
 

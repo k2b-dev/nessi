@@ -24,16 +24,14 @@ function models(key: string, value?: string): Model[] {
   const text = value?.trim();
   if (!text) return [];
   try {
-    const models = list.parse(
-      text.startsWith("[")
-        ? JSON.parse(text)
-        : text.split(",").map((id) => ({ id: id.trim(), name: id.trim() })),
-    );
+    const models = list.parse(JSON.parse(text));
+    if (models.some(m => !m.rates || (key === "TRANSCRIPTION_MODELS" && m.rates.second === undefined)))
+      throw Error("Missing rates");
     if (key !== "CHAT_MODELS" && models.some((m) => m.reasoningEffort !== undefined))
       throw Error("reasoningEffort requires a chat model");
     return models;
   } catch {
-    throw Error("Invalid " + key + ". Use unique model IDs or a JSON array of model definitions.");
+    throw Error("Invalid " + key + ". Use a JSON array with unique IDs and rates for every model, including rates.second for audio.");
   }
 }
 
@@ -59,7 +57,7 @@ export function demoConfig(env: Record<string, string | undefined>, apiKey: stri
     audio: models("TRANSCRIPTION_MODELS", env.TRANSCRIPTION_MODELS),
   };
   if (!catalog.chat.length) throw Error("Set CHAT_MODELS to at least one chat model ID.");
-  function pricing(prefix: "" | "DECISION_") {
+  function pricing(prefix: "" | "DECISION_" | "TRANSCRIPTION_") {
     const field = env[prefix + "COST_FIELD"];
     const units = env[prefix + "COST_UNITS_PER_EUR"];
     if (field === undefined && units === undefined) return;
@@ -68,19 +66,21 @@ export function demoConfig(env: Record<string, string | undefined>, apiKey: stri
       throw Error(`Set ${prefix}COST_FIELD and a positive ${prefix}COST_UNITS_PER_EUR together.`);
     return costReader(parsed.data);
   }
-  const decisionCost = pricing("DECISION_");
-  let decisionAccess;
-  if (env.DECISION_BASE_URL !== undefined || env.DECISION_API_KEY !== undefined || decisionCost) {
-    const key = env.DECISION_API_KEY?.trim();
-    if (!catalog.decision.length || !key || /[\r\n]/.test(key))
-      throw Error("Set DECISION_MODELS, DECISION_BASE_URL and DECISION_API_KEY together.");
-    decisionAccess = {
-      baseURL: endpoint(env.DECISION_BASE_URL, "DECISION_BASE_URL"),
-      apiKey: key,
-      readCost: decisionCost,
-    };
+  function separate(prefix: "DECISION" | "TRANSCRIPTION", group: "decision" | "audio") {
+    const readCost = pricing(`${prefix}_`);
+    const url = env[prefix + "_BASE_URL"];
+    const key = env[prefix + "_API_KEY"]?.trim();
+    if (url === undefined && key === undefined && !readCost) return;
+    if (!catalog[group].length || !key || /[\r\n]/.test(key))
+      throw Error(`Set ${prefix}_MODELS, ${prefix}_BASE_URL and ${prefix}_API_KEY together.`);
+    return { baseURL: endpoint(url, prefix + "_BASE_URL"), apiKey: key, readCost };
   }
-  return { access: { baseURL, apiKey, readCost: pricing("") }, decisionAccess, catalog };
+  return {
+    access: { baseURL, apiKey, readCost: pricing("") },
+    decisionAccess: separate("DECISION", "decision"),
+    transcriptionAccess: separate("TRANSCRIPTION", "audio"),
+    catalog,
+  };
 }
 
 // Only public model metadata goes into the page, never the gateway credentials.

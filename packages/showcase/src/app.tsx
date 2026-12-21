@@ -13,6 +13,7 @@ import {
   HardDrive,
   Info,
   Layers,
+  LoaderCircle,
   MessageSquare,
   Mic,
   Minimize2,
@@ -28,7 +29,7 @@ import {
   Wrench,
   X,
 } from "lucide-solid";
-import { createEffect, createMemo, createSignal, For, Show, onCleanup, onMount } from "solid-js";
+import { createEffect, createMemo, createSignal, For, Show, on, onCleanup, onMount } from "solid-js";
 import { createStore } from "solid-js/store";
 import { render } from "solid-js/web";
 import {
@@ -53,7 +54,8 @@ import {
 } from "../models";
 import { demo, formatBalance, initialKind, labels, modeFor, options, type Connection } from "./playground";
 import { workspace } from "./session";
-import { answerPart, conversation, type Session, type Turn } from "./stream";
+import { defaultFollowUp, suggest, suggestionRequest } from "./suggestion";
+import { answerPart, conversation, outputsFor, type Session, type Turn } from "./stream";
 import {
   repo,
   Details,
@@ -102,8 +104,6 @@ function App() {
   const [reading, setReading] = createSignal<AbortController>();
   onCleanup(() => reading()?.abort());
   const [compacting, setCompacting] = createSignal(false);
-  const [system, setSystem] = createSignal(defaultSystem);
-  const [compactPrompt, setCompactPrompt] = createSignal(defaultCompaction);
   const [files, setFiles] = createSignal<Attachment[]>([]);
   const fileNames = createMemo(() =>
     files().map((f) => ({ name: f.name, image: typeof f.body !== "string" })),
@@ -137,7 +137,13 @@ function App() {
       ? "Image input is off. Check Limits & capabilities in your provider settings."
       : "Choose a model with image input to attach images.";
   }
-  const localEnabled = () => agent() && limits().tools && prefs.javascript;
+  const javascriptEnabled = () => limits().tools && prefs.javascript;
+  const localEnabled = () => agent() && javascriptEnabled();
+  const prompts = createMemo(() => ({
+    systemPrompt: prefs.systemPrompt ?? defaultSystem,
+    compactPrompt: prefs.compactPrompt ?? defaultCompaction,
+    followUpPrompt: prefs.followUpPrompt ?? defaultFollowUp,
+  }));
   const example = () => demo(agent() && !localEnabled() ? "chat" : kind());
   const localFiles = createMemo(() => {
     const files = w.desk().files;
@@ -183,7 +189,7 @@ function App() {
     profile() ? summaryProfiles().map((c) => ({ id: c.id, name: c.alias })) : catalog.chat;
   const summaryChoice = () => summaryChoices().find((c) => c.id === summaryId());
   const config = createMemo(() => ({
-    javascript: limits().tools && prefs.javascript,
+    javascript: javascriptEnabled(),
     context: limits().tools && prefs.contextTools,
     discovery: limits().tools && prefs.discovery,
     orders: limits().tools && prefs.orders,
@@ -192,7 +198,7 @@ function App() {
     agent: limits().tools && prefs.agentCompact && prefs.contextTools,
     threshold: prefs.threshold,
     keepRecentRatio: prefs.keepRecentRatio,
-    prompt: compactPrompt(),
+    prompt: prompts().compactPrompt,
     model: summaryProfile()?.model.id ?? summaryChoice()?.id,
   }));
   function toggleTool(key: ToolSetting) {
@@ -237,8 +243,48 @@ function App() {
   });
   const focus = () =>
     document.querySelector<HTMLElement>(".composer textarea")?.focus({ preventScroll: true });
+  const [suggestion, setSuggestion] = createSignal<string>();
+  let suggesting: AbortController | undefined;
+  function dismissSuggestion() {
+    suggesting?.abort();
+    suggesting = undefined;
+    setSuggestion(undefined);
+  }
+  // Suggestions belong to one empty composer, never to the saved conversation.
+  createEffect(on(
+    [busy, () => draft().prompt, () => model().id, () => prefs.suggestions, () => prompts().followUpPrompt],
+    dismissSuggestion,
+  ));
+  onCleanup(dismissSuggestion);
+  function acceptSuggestion() {
+    const text = suggestion();
+    if (!text || draft().prompt || busy()) return;
+    edit({ prompt: text });
+    setValidation("");
+    focus();
+  }
+  async function offerFollowUp(turn: Turn, connection?: Connection) {
+    if (!agent() || !prefs.suggestions || busy() || draft().prompt || files().length || pendingFiles().length) return;
+    if (connection?.id !== profile()?.id || turn.model.id !== model().id) return;
+    if (connection && (w.budgetError(connection.model) || !w.keys.has(connection.id))) return;
+    const input = suggestionRequest(turn, prompts().followUpPrompt);
+    if (!input) return;
+    const controller = new AbortController();
+    suggesting = controller;
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(12000)]);
+    try {
+      const text = await suggest(input, signal, connection && w.access(connection));
+      if (!controller.signal.aborted) setSuggestion(text);
+    } catch {
+      if (!controller.signal.aborted) setSuggestion("");
+    } finally {
+      if (suggesting === controller) suggesting = undefined;
+      if (!connection) void w.quota();
+    }
+  }
   function reset(item?: Session) {
     if (busy()) return;
+    dismissSuggestion();
     close();
     setFiles([]);
     w.start(item);
@@ -484,12 +530,7 @@ function App() {
               prompts={() => settings("prompts")}
             />
           ) : section === "prompts" ? (
-            <Prompts
-              system={system()}
-              compact={compactPrompt()}
-              setSystem={setSystem}
-              setCompact={setCompactPrompt}
-            />
+            <Prompts values={prompts()} update={w.settings} />
           ) : section === "policy" ? (
             <Policies
               settings={prefs}
@@ -805,22 +846,12 @@ function App() {
   const specs = createMemo(() => toolTokens(loaded()));
   function inspectTools() {
     open("Agent tools", () => (
-      <>
-        <AgentTools
-          supported={limits().tools}
-          prefs={prefs}
-          loaded={new Set(loaded().map((t) => t.def.name))}
-          toggle={toggleTool}
-        />
-        <Chips
-          files={w.desk().files.filter((f) => f.kind !== "upload").map((f) => ({
-            name: f.file.name, image: false, localId: f.id,
-          }))}
-          local={localFiles()}
-          enabled={localEnabled()}
-          detach={busy() ? undefined : detach}
-        />
-      </>
+      <AgentTools
+        supported={limits().tools}
+        prefs={prefs}
+        loaded={new Set(loaded().map((t) => t.def.name))}
+        toggle={toggleTool}
+      />
     ), "tool-dialog");
   }
   const used = createMemo(() => {
@@ -831,7 +862,7 @@ function App() {
         ...draft(),
         ...attachments(),
         kind: agent() && !useTools() ? "chat" : kind(),
-        systemPrompt: system(),
+        systemPrompt: prompts().systemPrompt,
         context: agent() ? config() : undefined,
         history: activeContext().history,
         summary: current.summary?.text,
@@ -862,7 +893,7 @@ function App() {
       kind: compact || (agent() && !useTools()) ? "chat" : kind(),
       model: model().id,
       prompt: compact ? compactRequest : draft().prompt.trim(),
-      systemPrompt: group() === "chat" ? system() : undefined,
+      systemPrompt: group() === "chat" ? prompts().systemPrompt : undefined,
       history: pairs,
       summary: agent() ? current.summary?.text : undefined,
       compact: compact ? true : undefined,
@@ -903,34 +934,53 @@ function App() {
     if (current.local) history.replaceState({ session: current.id }, "");
     const names = localEnabled() ? [...pendingFiles(), ...fileNames()] : fileNames();
     const sessionId = current.id;
+    const index = current.turns.length;
     void w
       .run(input, model(), c?.id, access, {
         files: names.length ? names : undefined,
         indices: activeContext().indices,
         summaryProfile: secondary,
       })
-      .finally(() => {
-        if (current.id !== sessionId || busy() || document.querySelector("dialog[open]")) return;
+      .then(() => {
+        if (current.id !== sessionId || busy()) return;
+        const turn = current.turns[index];
+        if (turn?.done) void offerFollowUp(turn, c);
+        if (document.querySelector("dialog[open]")) return;
+        if (document.activeElement?.closest(".preview")) return;
         focus();
       });
     setFiles([]);
     edit({ prompt: "" });
   }
+  const activities = {
+    waiting: { label: "Waiting for response" },
+    thinking: { label: "Thinking" },
+    tool: { label: "Preparing tool call" },
+    javascript: { label: "run_javascript", detail: "Writing" },
+    running: { label: "run_javascript", detail: "Running locally" },
+    result: { label: "Using tool result" },
+  };
+  function Pending(p: { label: string; detail?: string }) {
+    return (
+      <div role="status" aria-atomic="true" class="pending">
+        <LoaderCircle size={14} aria-hidden="true" />
+        <code>{p.label}</code>
+        <Show when={p.detail}><span>{p.detail}</span></Show>
+      </div>
+    );
+  }
   function Compaction(p: { active?: boolean }) {
     return (
-      <div class="compaction" role="status" aria-atomic="true">
-        <Show when={p.active} fallback={
+      <Show when={p.active} fallback={
+        <div class="compaction" role="status" aria-atomic="true">
           <button onClick={inspectContext} title="Inspect current context">
             <Minimize2 size={14} aria-hidden="true" />
             Context compacted
           </button>
-        }>
-          <span>
-            <Minimize2 size={14} aria-hidden="true" />
-            Context compacting<span class="compaction-dots" aria-hidden="true"><i>.</i><i>.</i><i>.</i></span>
-          </span>
-        </Show>
-      </div>
+        </div>
+      }>
+        <Pending label="Context compacting" />
+      </Show>
     );
   }
   function Answer(p: { turn: Turn }) {
@@ -990,13 +1040,23 @@ function App() {
                   </>
                 )}
               </Show>
-              <For each={w.desk().outputs.get(current.turns.indexOf(t))?.[i]}>
-                {(item) => <LocalOutput item={item} files={w.desk().files} />}
+              <For each={outputsFor(t, i, w.desk().outputs.get(current.turns.indexOf(t))?.[i])}>
+                {(item) => (
+                  <LocalOutput
+                    item={item}
+                    files={w.desk().files}
+                    detach={busy() ? undefined : detach}
+                    live={!!w.running() && t === current.turns.at(-1)}
+                  />
+                )}
               </For>
               <Show when={t.compactions?.includes(i + 1)}><Compaction /></Show>
             </>
           )}
         </For>
+        <Show when={current.turns.at(-1) === t && !t.done && !t.error && !w.summarizing() && w.activity()}>
+          {(activity) => <Pending {...activities[activity()]} />}
+        </Show>
         <Show when={current.turns.at(-1) === t && !compacting() && w.summarizing()}>
           <Compaction active />
         </Show>
@@ -1004,7 +1064,7 @@ function App() {
           {(pending) => <Approval {...pending} names={w.desk().files.map((f) => f.file.name)} />}
         </Show>
         <Show when={t.done?.toolsLimited && !t.tools?.length}>
-          <small>The last available demo call was reserved for an answer without tools. Check Usage &amp; policies.</small>
+          <small>The last call this minute was used for an answer without tools. Check Usage &amp; policies.</small>
         </Show>
         <Show when={t.done?.truncated}>
           <small>Output limit reached. The answer is incomplete.</small>
@@ -1047,11 +1107,6 @@ function App() {
           <Show when={profile()}>{(c) => <span>{c().alias}</span>}</Show>
         </div>
         <Answer turn={t} />
-        <Show when={!t.done && !t.error && !t.text && !t.scores && !w.approval() && !w.summarizing()}>
-          <p role="status" class="pending">
-            {w.processing() ? "Running JavaScript locally…" : t.tools?.length || t.tool ? "Using tool result…" : "Waiting for a response…"}
-          </p>
-        </Show>
         <Show when={t.error}>
           <p role="alert" class="run-error">
             <Info size={16} />
@@ -1250,15 +1305,27 @@ function App() {
                       remove={busy() ? undefined : (i) => setFiles(files().filter((_, j) => j !== i - pendingFiles().length))}
                     />
 
-                    <div class="editarea">
+                    <div class="editarea" classList={{ suggested: !!suggestion() }}>
                       <textarea
                         aria-label="Message"
+                        aria-describedby={suggestion() ? "accept-suggestion" : undefined}
                         maxlength={maxChars}
                         rows="2"
-                        placeholder={!initial() && agent() ? "Ask a follow-up…" : placeholder[mode()]}
+                        placeholder={suggestion() === "" ? "Suggestion unavailable. Ask a follow-up…" :
+                          suggestion() ?? (!initial() && agent() ? "Ask a follow-up…" : placeholder[mode()])}
                         value={draft().prompt}
                         onInput={(e) => edit({ prompt: e.currentTarget.value })}
                         onKeyDown={(e) => {
+                          if (suggestion() && !e.isComposing && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
+                            if (e.key === "Tab") {
+                              e.preventDefault();
+                              return acceptSuggestion();
+                            }
+                            if (e.key === "Escape") {
+                              e.preventDefault();
+                              return dismissSuggestion();
+                            }
+                          }
                           if (
                             e.key === "Enter" &&
                             !e.shiftKey &&
@@ -1270,6 +1337,13 @@ function App() {
                           }
                         }}
                       />
+                      <Show when={suggestion()}>
+                        <button id="accept-suggestion" aria-label="Accept suggestion" aria-keyshortcuts="Tab"
+                          title="Accept suggestion (Tab) · Dismiss (Esc)" onClick={acceptSuggestion}>
+                          <span>Press <kbd>Tab</kbd> to accept</span>
+                          <span>Use suggestion</span>
+                        </button>
+                      </Show>
                       <Show when={draft().prompt}>
                         <IconButton
                           title="Clear prompt"

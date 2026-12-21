@@ -1,3 +1,5 @@
+import { withRequestHooks } from "../chat-request.js";
+import { modelCatalog, type ModelCatalog } from "../models.js";
 import { inBandReasoning } from "../shared/in-band-reasoning.js";
 import { buildRequest, errorEnvelope, malformedRecordError, streamEndedError } from "../shared/errors.js";
 import { assertOnlySupportedFiles } from "../shared/messages.js";
@@ -255,7 +257,7 @@ const usageFromChunk = (chunk: SSEChunk, readCost: OpenAICompatibleConfig["readC
   if (cacheRead !== undefined && Number.isSafeInteger(cacheRead) && cacheRead >= 0) usage.cacheRead = cacheRead;
   if (cacheWrite !== undefined && Number.isSafeInteger(cacheWrite) && cacheWrite >= 0) usage.cacheWrite = cacheWrite;
   const cost = reportedCost(chunk.usage, readCost);
-  if (cost) usage.cost = cost;
+  if (cost) usage.reportedCost = cost;
   const reasoning = chunk.usage.completion_tokens_details?.reasoning_tokens;
   if (reasoning !== undefined && Number.isSafeInteger(reasoning) && reasoning >= 0) usage.reasoning = reasoning;
   return usage;
@@ -277,12 +279,13 @@ const applyReasoning = (body: Record<string, unknown>, request: GenerateRequest,
   else body.reasoning_effort = effort;
 };
 
-export const openAICompatible = (config: OpenAICompatibleConfig): Provider => {
+export const openAICompatible = (config: OpenAICompatibleConfig): Provider & ModelCatalog => {
   const url = endpointURL(config.baseURL, "chat/completions");
   const contextWindow = config.contextWindow ?? 128_000;
   const resolveTemperature = (request: GenerateRequest) => request.temperature ?? config.temperature;
 
-  const provider: Provider = {
+  const provider: Provider & ModelCatalog = {
+    ...modelCatalog(config),
     name: config.name,
     family: "openai-compatible",
     model: config.model,
@@ -569,5 +572,6 @@ export const openAICompatible = (config: OpenAICompatibleConfig): Provider => {
     },
   };
 
-  return provider;
+  if (!config.hooks && !config.pricing) return provider;
+  return { ...withRequestHooks(provider, config.hooks, config.pricing), listModels: provider.listModels };
 };

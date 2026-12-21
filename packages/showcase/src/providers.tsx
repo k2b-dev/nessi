@@ -1,3 +1,4 @@
+import { listModels } from "@k2b/nessi/ai";
 import { mapping } from "../pricing";
 import { createSignal, For, onCleanup, Show } from "solid-js";
 import {
@@ -126,17 +127,9 @@ export function AddProvider(p: {
     if (e.submitter?.id === "test") {
       setBusy(true);
       try {
-        const base = item.baseURL.endsWith("/") ? item.baseURL : item.baseURL + "/";
-        const r = await fetch(new URL("models", base), {
-          headers: { Authorization: "Bearer " + apiKey },
-          redirect: "error",
-          credentials: "omit",
-          signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10000)]),
-        });
-        if (!r.ok) throw Error();
-        const body = await r.json();
+        const models = await listModels({ baseURL: item.baseURL, apiKey, signal: controller.signal });
         report(
-          Array.isArray(body?.data) && body.data.some((v: { id?: string }) => v?.id === model)
+          models.some(entry => entry.id === model)
             ? "Connected. Model found in the catalog."
             : "Connected, but this model was not listed. Check the ID.",
         );
@@ -468,11 +461,9 @@ export function Policies(p: {
             <Row name="Rate limit">{demoCallsPerMinute} model calls per minute</Row>
             <Row name="Output limit">{p.outputLimit.toLocaleString("en-US")} tokens per call</Row>
             <small>
-              Resets at 00:00 UTC. Each call reserves its maximum estimated cost, including agent steps,
-              summaries and retries. A call may need more than the remaining balance.
-              We use reported prices when available, otherwise estimates based on usage and model rates.
-              Incomplete calls can keep their reservation. The shared budget may run out earlier.
-              The last available call before a minute or budget limit is reserved for an answer without tools.
+              Resets at 00:00 UTC. Each call can start while both budgets have credit left.
+              Calls in progress can take spending over the limit. We use reported prices when available,
+              then estimates from usage and model rates. Calls without a price still count toward the minute limit.
             </small>
             <Note>
               The demo keeps a daily keyed hash of your network and request times for rate limiting. It does

@@ -11,6 +11,7 @@ import {
   type Chunk,
   type Access,
 } from "../models";
+import type { Output, SavedPreview } from "./local-files";
 import { execute } from "../execute";
 
 export type Turn = {
@@ -24,6 +25,7 @@ export type Turn = {
   tools?: ToolRecord[];
   // Length of the accumulated answer when each tool result arrived. UI only.
   toolOffsets?: number[];
+  previews?: SavedPreview[];
   // Number of completed tools at each summary, or a manual action after the reply.
   compactions?: (number | "manual")[];
   scores?: Extract<Chunk, { type: "decision" }>["scores"];
@@ -36,6 +38,15 @@ export function answerPart(turn: Turn, position: number) {
   const start = turn.toolOffsets?.[position - 1] ?? 0;
   const end = position === (turn.tools?.length ?? 0) ? turn.text.length : turn.toolOffsets?.[position] ?? 0;
   return turn.text.slice(start, end);
+}
+
+// Only preview sources survive a reload. Merge them back into the local output order.
+export function outputsFor(turn: Turn, tool: number, local: Output[] = []) {
+  const outputs = [...local];
+  for (const preview of turn.previews ?? []) {
+    if (preview.tool === tool) outputs.splice(preview.position, 0, preview);
+  }
+  return outputs;
 }
 
 export function conversation(turns: Turn[], summary?: Summary, direct = false, prompt = "") {
@@ -73,15 +84,19 @@ export function acceptedSummary(text: string, stats: Stats | undefined, through:
     throw new AnswerError("Incomplete summary. Your chat is unchanged. Try a shorter summary.");
   return { text, through };
 }
-export class AnswerError extends Error {}
+export class AnswerError extends Error {
+  constructor(message: string, readonly reason?: Extract<Chunk, { type: "error" }>["reason"]) {
+    super(message);
+  }
+}
 const failures: Record<string, string> = {
   compaction:
     "No shorter, complete summary was returned. Your chat is unchanged. Try another model or a shorter summary.",
   minute: "Minute limit reached. Try again in a minute.",
   busy: "All available slots are busy. Try again shortly.",
-  day: "Your network’s remaining budget cannot cover this call. Try a smaller model or connect a provider.",
+  day: "Your network’s daily budget is spent. Try again after midnight UTC or connect a provider.",
   budget:
-    "The shared demo budget cannot cover this call. Try again after midnight UTC or connect a provider.",
+    "The shared demo budget is spent. Try again after midnight UTC or connect a provider.",
   max_turns: "The agent reached its turn limit. Try a simpler prompt or turn off tools.",
   timeout: "Time limit reached. Try a shorter response or a different model.",
   provider: "The model could not complete this request. Retry or switch models.",
@@ -98,7 +113,7 @@ export async function* readAnswer(
 ) {
   if (access) {
     for await (const event of execute(run, access, signal, pcm)) {
-      if (event.type === "error") throw new AnswerError(failures[event.reason]);
+      if (event.type === "error") throw new AnswerError(failures[event.reason], event.reason);
       yield event;
     }
     return;
@@ -156,7 +171,7 @@ export async function* decodeAnswer(response: Response) {
           throw new AnswerError("Incomplete response. Please retry.");
         }
         buffer = buffer.slice(end + 1);
-        if (chunk.type === "error") throw new AnswerError(failures[chunk.reason]);
+        if (chunk.type === "error") throw new AnswerError(failures[chunk.reason], chunk.reason);
         yield chunk;
         if (chunk.type === "done") return;
       }

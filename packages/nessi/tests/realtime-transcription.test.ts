@@ -78,6 +78,21 @@ const collect = async (events: AsyncIterable<RealtimeTranscriptionEvent>) => {
 };
 
 describe("vLLM realtime transcription", () => {
+  it("prices exact sample duration and captures the independent gateway charge once", async () => {
+    const { baseURL } = echoServer();
+    const seen: string[] = [];
+    const provider = vllmRealtimeTranscription("voice", {
+      baseURL, pricing: { currency: "units", audioPerSecond: 2 },
+      readCost: () => ({ currency: "EUR", amount: 0.02 }),
+      hooks: { afterRequest({ status, usage }) { seen.push(status + "/" + usage?.cost?.amount); } },
+    });
+    const events = await collect(provider.stream({ audio: chunks(new Int16Array(8_000)) }));
+    expect(events.at(-1)).toMatchObject({ type: "done", usage: {
+      audioSeconds: 0.5, cost: { currency: "units", amount: 1 }, reportedCost: { currency: "EUR", amount: 0.02 },
+    } });
+    expect(seen).toEqual(["completed/1"]);
+  });
+
   it("streams PCM16 audio and yields deltas and the final transcript", async () => {
     const { baseURL, sessions } = echoServer();
     const provider = vllmRealtimeTranscription("voxtral-realtime", { baseURL, apiKey: "test-key" });
@@ -90,7 +105,7 @@ describe("vLLM realtime transcription", () => {
     expect(events).toEqual([
       { type: "delta", text: "[32000]" },
       { type: "delta", text: "[3200]" },
-      { type: "done", text: "Hallo Welt", audioMs: 1_100, usage: { input: 3, output: 4, total: 7 } },
+      { type: "done", text: "Hallo Welt", audioMs: 1_100, usage: { input: 3, output: 4, total: 7, audioSeconds: 1.1 } },
     ]);
     const session = sessions[0]!;
     expect(session.path).toBe("/v1/realtime");
@@ -141,10 +156,15 @@ describe("vLLM realtime transcription", () => {
     const { baseURL } = realtimeServer((ws, event) => {
       if (event.type === "input_audio_buffer.append") ws.close(1011, "engine crashed");
     });
-    const provider = vllmRealtimeTranscription("voxtral-realtime", { baseURL });
+    const seen: unknown[] = [];
+    const provider = vllmRealtimeTranscription("voxtral-realtime", {
+      baseURL, pricing: { currency: "EUR", audioPerSecond: 1 },
+      hooks: { afterRequest({ usage }) { seen.push(usage); } },
+    });
 
     await expect(collect(provider.stream({ audio: chunks(new Int16Array(160)) })))
       .rejects.toThrow("vllm realtime connection closed before the transcript was done: engine crashed");
+    expect(seen).toMatchObject([{ estimated: true, audioSeconds: 0.01, cost: { amount: 0.01 } }]);
   });
 
   it("reports a rejected handshake as a connection failure", async () => {

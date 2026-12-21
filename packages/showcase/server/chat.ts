@@ -19,13 +19,13 @@ import {
 import { askBrowser } from "./actions";
 import { loadedTools, toolTokens } from "../agent";
 import { chatProvider, execute } from "../execute";
-import { reservation, type createLimits } from "./limits";
+import type { createLimits } from "./limits";
 
 export async function chat(
   req: Request,
   address: string,
   limits: ReturnType<typeof createLimits>,
-  gateway: { access: Access; decisionAccess?: Access; catalog: Catalog },
+  gateway: { access: Access; decisionAccess?: Access; transcriptionAccess?: Access; catalog: Catalog },
   makeProvider = chatProvider,
 ) {
   const origin = req.headers.get("origin");
@@ -59,19 +59,15 @@ export async function chat(
   }
   const group = protocol(input.kind);
   const { catalog } = gateway;
-  const access = group === "decision" && gateway.decisionAccess ? gateway.decisionAccess : gateway.access;
+  const access = group === "decision" ? gateway.decisionAccess ?? gateway.access
+    : group === "audio" ? gateway.transcriptionAccess ?? gateway.access : gateway.access;
   const model = catalog[group].find((item) => item.id === input.model);
   if (model && group === "chat" && !Object.hasOwn(bodyInput, "maxTokens"))
     input.maxTokens = input.compact ? summaryLimit(model) : limitsFor(model).output;
   if (!model || !allowed(model, input, pcm)) return Response.json({ reason: "input" }, { status: 400 });
   const summary = input.context?.model ? catalog.chat.find((m) => m.id === input.context?.model) : model;
   if (!summary) return Response.json({ reason: "input" }, { status: 400 });
-  const reserve = reservation(model, group, input.maxTokens);
-  const summaryReserve =
-    input.compact || input.context?.automatic || input.context?.agent
-      ? reservation(summary, "chat", summaryLimit(summary))
-      : 0;
-  const slot = limits.take(address, undefined, Math.max(reserve, summaryReserve));
+  const slot = limits.take(address);
   if ("reason" in slot)
     return Response.json(
       { reason: slot.reason },
@@ -94,7 +90,7 @@ export async function chat(
         const provider = upstream && {
           ...upstream,
           stream(request: Parameters<typeof upstream.stream>[0]) {
-            // Check after reservation so a summary or concurrent run counts too.
+            // Only the minute cap can make this the last known call.
             if (slot.remainingFollowups() || !request.tools?.length) return upstream.stream(request);
             toolsLimited = true;
             return upstream.stream({
@@ -121,13 +117,13 @@ export async function chat(
             const rejection = slot.charge();
             if (rejection) {
               limited = rejection.reason;
-              throw Error("Limit reached");
+              return limited;
             }
           },
         };
         for await (const chunk of execute(input, metered, signal, pcm, provider)) {
           if (limited) break;
-          if (toolsLimited && chunk.type === "error" && chunk.reason === "empty") chunk.reason = slot.limitReason();
+          if (toolsLimited && chunk.type === "error" && chunk.reason === "empty") chunk.reason = "minute";
           if (toolsLimited && chunk.type === "done") chunk.toolsLimited = true;
           send(chunk);
         }

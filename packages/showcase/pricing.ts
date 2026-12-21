@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { CostReader, Provider, Usage, UsageCost } from "@k2b/nessi/ai";
+import { estimateCost, withRequestHooks, type AfterRequestContext, type CostReader, type Pricing, type Provider, type Usage } from "@k2b/nessi/ai";
 
 const rate = z.number().min(0).max(100000);
 export const ratesSchema = z.object({
@@ -49,17 +49,24 @@ export function tokenCharges(rates: Rates, counts: Counts) {
     { label: "Output", tokens: output, rate: rates.output },
   ];
 }
+function pricing(rates?: Rates, audio = false): Pricing | undefined {
+  if (!rates) return;
+  if (audio) return rates.second === undefined ? undefined : { currency: "EUR", audioPerSecond: rates.second };
+  return {
+    currency: "EUR", inputPerMillion: rates.input, outputPerMillion: rates.output,
+    cacheReadPerMillion: rates.cacheRead, cacheWritePerMillion: rates.cacheWrite,
+  };
+}
+
+// Older local histories only contain counts.
 export function estimate(rates?: Rates, counts?: Counts) {
-  if (!rates || !counts) return;
-  if (counts.seconds !== undefined)
-    return rates.second === undefined ? undefined : rates.second * counts.seconds;
-  const charges = tokenCharges(rates, counts);
-  if (charges) return charges.reduce((sum, c) => sum + c.rate * c.tokens, 0) / 1e6;
+  const prices = pricing(rates, counts?.seconds !== undefined);
+  if (prices && counts) return estimateCost(prices, { ...counts, audioSeconds: counts.seconds })?.amount;
 }
 
 export type Billing = {
   rates?: Rates;
-  beforeNext?: () => void;
+  beforeNext?: () => string | undefined;
   onCharge?: (amount: number) => void;
 };
 
@@ -78,42 +85,25 @@ export function validUsage(usage?: Usage) {
 // Settle each provider attempt once. A tool loop or schema repair can span several attempts.
 export function meter({ rates, beforeNext, onCharge }: Billing) {
   const prices: (Price | undefined)[] = [];
-  function record(
-    cost?: UsageCost,
-    counts?: Counts,
-    modelRates: Rates | null | undefined = rates,
-    index = prices.length,
-  ) {
-    const reported = cost?.currency === "EUR" ? cost.amount : undefined;
-    const amount = reported ?? estimate(modelRates ?? undefined, counts);
-    if (amount === undefined || !Number.isFinite(amount) || amount < 0) {
-      prices[index] = undefined;
-      return;
-    }
-    prices[index] = { amount, source: reported === undefined ? "estimated" : "reported" };
-    onCharge?.(amount);
-  }
-  function wrap(upstream: Provider, info?: { rates?: Rates }): Provider {
-    return {
-      ...upstream,
-      async *stream(request) {
-        if (prices.length) beforeNext?.();
-        // A consumer may close the stream on an issue before it reaches the footer.
-        const index = prices.length;
+  const hooks = {
+    beforeRequest() {
+      const reason = prices.length ? beforeNext?.() : undefined;
+      if (reason) return { action: "stop" as const, meta: reason };
+    },
+    afterRequest({ usage, status }: Pick<AfterRequestContext<unknown>, "usage" | "status">) {
+      if (status === "blocked") return;
+      const reported = usage?.reportedCost?.currency === "EUR" ? usage.reportedCost.amount : undefined;
+      const amount = reported ?? (usage?.cost?.currency === "EUR" ? usage.cost.amount : undefined);
+      if (amount === undefined || !Number.isFinite(amount) || amount < 0) {
         prices.push(undefined);
-        let latest: Usage | undefined;
-        let finished = false;
-        for await (const event of upstream.stream(request)) {
-          if (event.type === "usage") {
-            latest = event.usage;
-            if (event.finishReason) finished = true;
-          }
-          yield event;
-        }
-        // Interim counts on an interrupted request cannot replace its reservation.
-        if (finished) record(latest?.cost, validUsage(latest), info ? (info.rates ?? null) : rates, index);
-      },
-    };
+        return;
+      }
+      prices.push({ amount, source: reported === undefined ? "estimated" : "reported" });
+      onCharge?.(amount);
+    },
+  };
+  function wrap(upstream: Provider, info?: { rates?: Rates }): Provider {
+    return withRequestHooks(upstream, hooks, pricing(info ? info.rates : rates));
   }
   function total(): Price | undefined {
     let sum: Price | undefined;
@@ -127,5 +117,10 @@ export function meter({ rates, beforeNext, onCharge }: Billing) {
     }
     return sum;
   }
-  return { record, wrap, total, calls: () => prices.length, priceAt: (index: number) => prices[index] };
+  return {
+    options: (audio = false) => ({ pricing: pricing(rates, audio), hooks }),
+    wrap, total,
+    calls: () => prices.length,
+    priceAt: (index: number) => prices[index],
+  };
 }

@@ -166,6 +166,8 @@ describe("nessi loop lifecycle", () => {
         finished = true;
         return collected;
       });
+      // Drain the provider stream and its hooks before advancing the tool clock.
+      await settle();
       // Step through the tool's 60 ms; nothing may need the time after it.
       for (let ms = 0; ms <= 60 && !finished; ms++) {
         await settle();
