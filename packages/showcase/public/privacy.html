@@ -65,6 +65,12 @@
         information and other people’s personal data out of the demo.
       </p>
       <p>
+        <strong>Follow-up suggestions.</strong> After an Agent reply, the Playground can send excerpts
+        of your last message and the reply to the same model to suggest a next prompt. This extra
+        request counts toward your budget. Suggestions are on by default. You can turn them off
+        under <strong>Settings → General</strong>.
+      </p>
+      <p>
         <strong>Your own provider.</strong> The endpoint you choose receives your IP address, API key,
         and the content of direct requests. Testing a connection sends the key to that endpoint to
         retrieve its model list. Our server does not receive your key or the content of direct requests.
@@ -82,6 +88,12 @@
         Results can include file contents. A new message always requires a fresh approval for JavaScript.
         For the shared demo, the reply passes through our server using a temporary request ID.
         With your own provider, it goes directly to that provider.
+      </p>
+      <p>
+        Interactive previews run in a separate sandbox without direct access to the Playground,
+        your chat files or your provider keys. Keep sensitive information out of previews. Their scripts can read any data you include.
+        Local history saves the preview source, including any data embedded by the approved script.
+        When you reopen a chat, a saved preview runs only if you choose Start preview.
       </p>
       <p>
         Your browser displays generated files, charts, and text comparisons. Downloads start
@@ -116,7 +128,9 @@
         open it from History and choose <strong>Settings → General → Delete current session</strong>.
       </p>
       <p>
-        The app also uses local storage for preferences, spending totals, budgets, and any connection
+        Local storage also keeps custom system, compaction and follow-up prompts, even with local
+        history off. Reset them individually under <strong>Settings → Prompts</strong>.
+        The app stores other preferences, spending totals, budgets, and any connection
         settings you choose to remember. These can remain until you change them or clear this site’s
         data in your browser. Clearing site data removes local history and settings together.
         It cannot delete copies already sent to a provider. The Playground uses no advertising cookies
@@ -133,11 +147,11 @@
         when you use a direct connection.
       </p>
       <p>
-        To limit abuse and control spending, the demo records a timestamp, a reserved or charged amount,
+        To limit abuse and control spending, the demo records a timestamp, the known charge or estimate,
         and a pseudonymous network identifier per model call. It derives the identifier from the IPv4
         address or IPv6 network prefix using a key that changes daily. The quota database stores no raw
         IP addresses. Records expire after the UTC day and the rolling one-minute limit have passed.
-        The next demo reservation removes expired entries, so they can remain longer while the demo is idle.
+        The next demo call removes expired entries, so they can remain longer while the demo is idle.
       </p>
 
       <h2>Providers and processing locations</h2>
@@ -145,6 +159,7 @@
         The hosted demo sends Agent and Generate requests to Hetzner Inference.
         For Decision, it sends your input, instructions, and criteria to Cortecs,
         which routes them to a provider running the selected decision model.
+        When you use hosted transcription, Cortecs receives your audio and language selection.
       </p>
       <p>
         Hosting services, AI gateways, and model providers process data for the functions described above.

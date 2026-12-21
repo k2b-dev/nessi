@@ -1,3 +1,10 @@
+export { estimateCost } from "./pricing.js";
+export type { Pricing, UsageEstimate } from "./pricing.js";
+export { RequestBlockedError, RequestHookError } from "./hooks.js";
+export type { RequestHooks, BeforeRequestResult, BeforeRequestContext, AfterRequestContext, RequestKind, ProviderInfo } from "./hooks.js";
+export { withRequestHooks } from "./chat-request.js";
+export { listModels } from "./models.js";
+export type { ListModelsOptions, ModelCatalog, ModelCatalogConfig, ProviderModel } from "./models.js";
 export { complete } from "./complete.js";
 export { ProviderError } from "./shared/errors.js";
 export type { ProviderErrorDetails } from "./shared/errors.js";
@@ -78,6 +85,7 @@ export type {
   TimeoutIssue,
   TransportReport,
   Usage,
+  Cost,
   UsageCost,
   CostReader,
   UserMessage,

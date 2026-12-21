@@ -188,6 +188,12 @@ export const normalizeConnectionError = (label: string, error: unknown) => {
   return { error: formatConnectionError(label, error), retryable: true, ...(code !== undefined ? { code } : {}) };
 };
 
+/** Best-effort accounting only. A timeout or connection reset may follow billable work. */
+export function rejectedBeforeGeneration({ status, code }: { status?: number; code?: string }) {
+  if (status !== undefined) return (status >= 400 && status < 500 && status !== 408) || status === 503;
+  return code === "ECONNREFUSED" || code === "ENOTFOUND" || code === "EAI_AGAIN";
+}
+
 export type ProviderErrorDetails = {
   /** Last usage snapshot received before failure, if any. */
   usage?: Usage;

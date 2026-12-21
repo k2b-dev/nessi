@@ -24,13 +24,17 @@ const orders = defineTool({
   })),
 );
 
-export const javascriptAPI = [
+const javascriptAPI = [
   "Date and Math for time and calculations.",
   "files.list() returns metadata. files.open(name) gives text(), json(), sheets(), rows({sheet}) or rows().",
   "Iterate CSV or Excel XLSX with for (const row of file.rows()) using column names. CSV values are strings.",
   "files.create(name, text) attaches a download. Add {temporary:true} as third argument for scratch files.",
   "Reopen files by name across runs. files.delete(name) removes generated files only. Names must be unique.",
   "plot.bar(title, data), plot.pie(title, data), plot.line(title, data) take an object of up to 20 label:number pairs.",
+  'For apps, games and widgets, end the script with: ui.render({title, html, css, js}); return "Preview ready"; Returning the object alone shows nothing in chat.',
+  "Pass strings. Preview js runs after the HTML fragment with DOM, canvas, timers and events. Use addEventListener in js, never inline event attributes or nested frames. No network, imports, external assets, files or ui.",
+  "Do not repeat the title. html and body fill the resizable iframe. Give the app width:100% and height:100% and center its content. Reserve space for controls and labels before sizing a canvas. Preserve its aspect ratio on mobile.",
+  "Inherit dark text on white or light text on black (prefers-color-scheme: dark). If styling colors, set contrasting foreground and background together.",
   "diff(before, after) compares two strings. Outputs appear in chat. Never invent download links.",
 ];
 
@@ -38,7 +42,7 @@ function scriptTool(javascript: Access["javascript"]) {
   return defineTool({
     name: "run_javascript",
     description:
-      "Run synchronous JavaScript in a browser sandbox after approval. Use one function body ending with an explicit return statement, e.g. return {total}. No network, DOM or imports. Create charts, calculate, read and write local files. " + javascriptAPI.join(" "),
+      "Run synchronous JavaScript in a browser sandbox after approval. Use one function body ending with an explicit return statement, e.g. return {total}. No network, page DOM or imports in the outer script. Create interactive HTML previews, plot charts, calculate, read and write local files. " + javascriptAPI.join(" "),
     inputSchema: javascriptInput,
     outputSchema: javascriptResult,
   }).client(({ code }) => {

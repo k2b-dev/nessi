@@ -1,7 +1,11 @@
-import type { Usage, UsageCost } from "./types.js";
+import type { Pricing } from "./pricing.js";
+import type { ModelCatalog } from "./models.js";
+import type { Usage } from "./types.js";
 
 export type TranscriptionRequest = {
   file: Blob;
+  /** Optional duration hint if the gateway omits audio usage. */
+  audioSeconds?: number;
   /** Override the file name, or supply one for an unnamed Blob. */
   filename?: string;
   /** ISO-639-1 language code, for example "de". Omit for automatic detection. */
@@ -13,10 +17,11 @@ export type TranscriptionRequest = {
 
 export type TranscriptionResult = {
   text: string;
-  cost?: UsageCost;
+  usage?: Usage;
 };
 
-export type TranscriptionProvider = {
+export type TranscriptionProvider = Partial<ModelCatalog> & {
+  pricing?: Pricing;
   name: string;
   model: string;
   transcribe(request: TranscriptionRequest): Promise<TranscriptionResult>;
@@ -34,7 +39,8 @@ export type RealtimeTranscriptionEvent =
   /** Final transcript after the audio ended. `audioMs` is the duration of the sent audio. */
   | { type: "done"; text: string; audioMs: number; usage?: Usage };
 
-export type RealtimeTranscriptionProvider = {
+export type RealtimeTranscriptionProvider = Partial<ModelCatalog> & {
+  pricing?: Pricing;
   name: string;
   model: string;
   /** Required input sample rate in Hz. */

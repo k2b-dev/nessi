@@ -2,6 +2,7 @@
 // nessi – Types
 // ============================================================================
 
+import type { RequestHooks } from "./ai/hooks.js";
 import type { z } from "zod";
 import type {
   AssistantStopReason,
@@ -58,6 +59,7 @@ export type {
   ToolSpec,
   TimeoutIssue,
   Usage,
+  Cost,
   UsageCost,
   CostReader,
   UserMessage,
@@ -88,7 +90,7 @@ type TurnEventFields = LoopEventFields & {
 
 export type ToolActionKind = "approval" | "client_tool" | "custom_approval";
 
-export type OutboundEvent =
+export type OutboundEvent<TMeta = unknown> =
   | (LoopEventFields & { type: "loop_start" })
   | (TurnEventFields & { type: "turn_start"; resumed?: boolean })
   | (TurnEventFields & BlockStartEvent)
@@ -110,14 +112,14 @@ export type OutboundEvent =
   | (TurnEventFields & { type: "turn_end"; message: AssistantMessage })
   | (LoopEventFields & { type: "steer_applied"; message: string })
   | CompactionEvent
-  | (LoopEventFields & { type: "loop_end"; reason: DoneReason; aggregate: LoopAggregate });
+  | (LoopEventFields & { type: "loop_end"; reason: DoneReason; meta?: TMeta; aggregate: LoopAggregate });
 
 export type InboundEvent =
   /** Echo the request turnId for live replies. Omit it when seeding a verified saved decision before resume. */
   | { type: "approval_response"; callId: string; turnId?: string; approved: boolean }
   | { type: "tool_result"; callId: string; result: unknown };
 
-export type DoneReason = "stop" | "max_turns" | "context_overflow" | "error" | "aborted";
+export type DoneReason = "blocked" | "stop" | "max_turns" | "context_overflow" | "error" | "aborted";
 
 export type LoopToolCallAggregate = {
   callId: string;
@@ -255,7 +257,8 @@ export type ContextOptions = {
   maxToolResultChars?: number;
 };
 
-export type NessiOptions = {
+export type NessiOptions<TMeta = unknown> = {
+  hooks?: RequestHooks<GenerateRequest, TMeta>;
   agentId?: string;
   /** Correlates every outbound event emitted by one logical nessi() loop. Generated when omitted. */
   loopId?: string;
@@ -310,8 +313,8 @@ export type CoalesceOptions = {
   maxChars?: number;
 }
 
-export type NessiLoop = {
-  [Symbol.asyncIterator](): AsyncIterator<OutboundEvent>;
+export type NessiLoop<TMeta = unknown> = {
+  [Symbol.asyncIterator](): AsyncIterator<OutboundEvent<TMeta>>;
   push(event: InboundEvent): void;
   steer(message: string): void;
   abort(): void;
@@ -330,6 +333,7 @@ export type StructuredMeta = {
 
 
 export type StructuredOptions<TOutput extends z.ZodType = z.ZodType> = {
+  hooks?: RequestHooks<GenerateRequest>;
   /** Correlates the internal structured task. Generated when omitted. */
   loopId?: string;
   provider: Provider;
@@ -418,6 +422,8 @@ export type CompactionReport = {
   reason: CompactionReason;
   applied: boolean;
   requested: boolean;
+  /** Rejected before generation, with no usage to include in the price total. */
+  rejected?: true;
   usage?: Usage;
   through: number;
 };
@@ -425,7 +431,8 @@ type CompactionEvent =
   | (LoopEventFields & { type: "compaction_start"; reason: CompactionReason })
   | (LoopEventFields & { type: "compaction_end"; summary?: string } & CompactionReport);
 
-export type CompactOptions = {
+export type CompactOptions<TMeta = unknown> = {
+  hooks?: RequestHooks<GenerateRequest, TMeta>;
   agentId?: string;
   loopId?: string;
   store: SessionStore;
@@ -441,15 +448,15 @@ export type CompactResult = {
   usage?: Usage;
 }
 
-export type CompactDoneReason = "stop" | "error" | "aborted";
+export type CompactDoneReason = "blocked" | "stop" | "error" | "aborted";
 
-export type CompactEvent =
+export type CompactEvent<TMeta = unknown> =
   | (LoopEventFields & { type: "loop_start" })
   | CompactionEvent
   | (LoopEventFields & { type: "issue"; issue: NessiIssue })
-  | (LoopEventFields & { type: "loop_end"; reason: CompactDoneReason; result: CompactResult });
+  | (LoopEventFields & { type: "loop_end"; reason: CompactDoneReason; meta?: TMeta; result: CompactResult });
 
-export type CompactLoop = {
-  [Symbol.asyncIterator](): AsyncIterator<CompactEvent>;
+export type CompactLoop<TMeta = unknown> = {
+  [Symbol.asyncIterator](): AsyncIterator<CompactEvent<TMeta>>;
   abort(): void;
 }

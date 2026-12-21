@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import { complete, openAICompatibleTranscription, systemOneDecision } from "../../../src/ai/index.js";
+import { complete, listModels, openAICompatibleTranscription, systemOneDecision } from "../../../src/ai/index.js";
 import { endpoint, ENDPOINT_NAMES } from "../helpers/endpoints.js";
 import type { Provider, StreamEvent } from "../../../src/ai/types.js";
 
@@ -66,6 +66,12 @@ describe("provider redirects", () => {
       expect(leaked).toEqual([]);
     });
   }
+
+  it("model discovery refuses a redirect instead of resending credentials", async () => {
+    const { baseURL, leaked } = redirectingEndpoint();
+    await expect(listModels({ baseURL, format: "anthropic", apiKey: SECRET })).rejects.toThrow();
+    expect(leaked).toEqual([]);
+  });
 
   it("transcription refuses a redirect instead of resending credentials", async () => {
     const { baseURL, leaked } = redirectingEndpoint();

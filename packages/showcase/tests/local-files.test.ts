@@ -120,3 +120,41 @@ test("script completion and explicit return execute the file operation exactly o
   }
   expect(evaluate(module, 'files.create("out","data"); throw SyntaxError("no retry")').files).toEqual([]);
 });
+
+test("ui.render emits inert source in output order without returning it to the model", () => {
+  const source = {
+    title: "Game",
+    html: "<canvas></canvas>",
+    css: "canvas {width:100%}",
+    js: "document.querySelector('canvas').focus()",
+  };
+  const script = `
+    files.create("stats.txt", "42");
+    ui.render(${JSON.stringify(source)});
+    diff("a", "b");
+    return [typeof document, typeof window, typeof ui.render];`;
+  const run = evaluate(module, script);
+  expect(run.result).toEqual({ ok: true, output: true, value: '["undefined","undefined","function"]' });
+  expect(run.outputs.map((item) => item.kind)).toEqual(["file", "preview", "diff"]);
+  expect(run.outputs[1]).toEqual({ kind: "preview", source });
+  expect(evaluate(module, 'ui.render({title:"Note",html:"Hello"})').outputs).toEqual([
+    { kind: "preview", source: { title: "Note", html: "Hello", css: "", js: "" } },
+  ]);
+});
+
+test("preview validation and script errors roll back the entire operation", () => {
+  for (const code of [
+    'ui.render({title:"",html:"Hi"})',
+    'ui.render({title:"Bad",html:{}})',
+    'ui.render({title:"Empty",html:" "})',
+    'ui.render({title:"Large",html:"x".repeat(65536),js:"a"})',
+    'ui.render({title:"Unknown",html:"Hi",allow:"camera"})',
+    'ui.render({title:"Game",html:"Hi"}); throw Error()',
+    'for(let i=0;i<13;i++) ui.render({title:"Game",html:"Hi"})',
+  ]) {
+    const run = evaluate(module, 'files.create("file", "text");' + code);
+    expect(run.result.ok).toBe(false);
+    expect(run.files).toEqual([]);
+    expect(run.outputs).toEqual([]);
+  }
+});

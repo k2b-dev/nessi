@@ -1,5 +1,5 @@
 import { chartInput, diffInput } from "../models";
-import { checkFiles, fileName, isWorkbook, metadata, type LocalFile, type Output } from "./local-files";
+import { checkFiles, fileName, isWorkbook, metadata, previewSource, type LocalFile, type Output } from "./local-files";
 import { csvRows, readSlice, readText, table, workbook, type Read } from "./tables";
 
 export function inspect(file: File, read = readSlice): LocalFile {
@@ -97,6 +97,13 @@ export function runtime(initial: LocalFile[], read: Read = readSlice) {
         if (initial.some((f) => f.id === item.id)) outputs.push({ kind: "deleted", name });
         return true;
       }
+      case "preview": {
+        if (value.length > 131072) throw Error("Preview too large.");
+        const parsed = previewSource.safeParse(JSON.parse(value));
+        if (!parsed.success) throw Error("Use ui.render({title, html, css, js}) with strings up to 65,536 characters total.");
+        outputs.push({ kind: "preview", source: parsed.data });
+        return;
+      }
       case "chart": {
         if (value.length > 20000) throw Error("Chart too large.");
         const chart = chartInput.safeParse(JSON.parse(value));
@@ -148,6 +155,7 @@ export const api = `
     create: (name, text, options) => call(options?.temporary ? "temp" : "create", name, text),
     delete: name => call("delete", name),
   };
+  globalThis.ui = { render: source => call("preview", "", JSON.stringify(source)) };
   globalThis.plot = {};
   for (const type of ["bar", "line", "pie"]) {
     plot[type] = (title, data) => {

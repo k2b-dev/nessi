@@ -1,3 +1,5 @@
+import { chatRequest } from "./ai/chat-request.js";
+import { RequestBlockedError, type RequestHooks } from "./ai/hooks.js";
 import type {
   AssistantContentBlock, AssistantMessage, NessiIssue, OutboundEvent, Provider, ProviderRequest,
   SessionStore, ToolCallBlock, Usage,
@@ -29,6 +31,7 @@ type TurnResult =
 export async function* readProviderTurn(
   log: LoopEvents, turnCtx: TurnContext, store: SessionStore, provider: Provider,
   request: ProviderRequest & { signal: AbortSignal },
+  hooks?: RequestHooks<ProviderRequest>,
 ): AsyncGenerator<OutboundEvent, TurnResult> {
   const { agentId, loopId, measureGeneration, recordAssistantTurn, recordIssue, issueEvent } = log;
   const { signal } = request;
@@ -81,21 +84,23 @@ export async function* readProviderTurn(
         yield* reportFailure("Storing the partial assistant message failed", error);
       }
     }
-    if (message.content.length > 0 || usage) {
-      recordAssistantTurn(
-        message,
-        usage,
-        toolCalls.map((toolCall) => ({ callId: toolCall.id, name: toolCall.name, args: toolCall.args })),
-        turnIssues.issues,
-        turnIssues.toolIssues,
-      );
-    }
+    // An empty failed attempt still affects price coverage, but stays out of stored history.
+    recordAssistantTurn(
+      message,
+      usage,
+      toolCalls.map((toolCall) => ({ callId: toolCall.id, name: toolCall.name, args: toolCall.args })),
+      turnIssues.issues,
+      turnIssues.toolIssues,
+    );
     yield { type: "turn_end", agentId, loopId, ...turnCtx, message };
   };
 
   try {
     signal.throwIfAborted();
-    const providerIterator = provider.stream(request)[Symbol.asyncIterator]();
+    const providerIterator = chatRequest(provider, request, hooks, { kind: "chat", agentId, loopId, turnId: turnCtx.turnId }, usage => {
+      turnUsage = usage;
+      turnUsageReported = true;
+    })[Symbol.asyncIterator]();
     try {
       streamLoop: while (true) {
         if (signal.aborted) break;
@@ -180,9 +185,10 @@ export async function* readProviderTurn(
         }
       }
     } finally {
-      await providerIterator.return?.();
+      await providerIterator.return(undefined);
     }
   } catch (error) {
+    if (error instanceof RequestBlockedError) throw error;
     if (signal.aborted) {
       yield* closeUnfinishedTurn("interrupted", true);
       return { kind: "aborted" };

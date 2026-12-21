@@ -253,6 +253,9 @@ type Usage = {
   cacheRead?: number;
   cacheWrite?: number;
   reasoning?: number;
+  estimated?: boolean;
+  audioSeconds?: number;
+  reportedCost?: { amount: number; currency: string };
   cost?: { amount: number; currency: string };
 };
 ```
@@ -261,12 +264,28 @@ type Usage = {
 to it (`cacheWrite`). `reasoning` is part of `output`. Keep missing counts
 unknown. Apply separate cache rates only to the corresponding share of input.
 
-Chat, System One and file transcription accept an optional synchronous
-`readCost` callback. Map the raw `usage` object to an amount in major currency
-units and a currency string, or return `undefined`. Read `usage.cost` for chat
-and decisions and `result.cost` for files. Zero is valid. An aggregate omits
-cost if a turn lacks a price or the currencies differ. Keep pricing rules and
-currency conversion in the application.
+All built-in model adapters accept `pricing` for `usage.cost` and a synchronous
+`readCost(rawUsage)` for `usage.reportedCost`. File transcription returns
+`result.usage`. Preserve zero and keep different units separate. An aggregate
+includes each price only with complete coverage in one currency.
+Use `estimateCost(provider | pricing, usage)` from the root or `/ai`.
+Supply `currency`, `inputPerMillion` and `outputPerMillion`, optionally
+`cacheReadPerMillion` and `cacheWritePerMillion`. An explicit `cacheRead`
+overrides `cacheReadRatio` (0 to 1). For audio use `audioPerSecond` with
+`audioSeconds`. Missing usage may produce approximate counts marked `estimated`.
+This includes input-only estimates after dispatch on timeout or cancellation,
+duration hints for audio files and partial audio sent before an interruption.
+
+## Request hooks
+
+Use `hooks` on the provider or loop, or pass hooks as the third argument to
+`complete`. In `beforeRequest`, return nothing, `{ action: "continue", request }`
+or `{ action: "stop", meta }`. On stop, handle `loop_end.reason === "blocked"`
+and optional `meta` in agent and compaction loops. Direct calls and structured
+output throw `RequestBlockedError`. Bound the duration of async hooks so cancellation can finish. Record usage in `afterRequest` once per
+`requestId`, including interrupted attempts. Loop hooks wrap provider hooks.
+Pick a single layer for accounting. A positive-balance policy allows a final
+call to overshoot. Keep budgets in the application.
 
 A `usage` event without `finishReason` is an interim count; the final one
 carries the finish reason. Replace the previous count for that request.

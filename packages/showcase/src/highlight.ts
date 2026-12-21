@@ -9,11 +9,17 @@ const highlighter = createHighlighterCoreSync({
   themes: [light, dark],
   langs: [json],
 });
-export function paint(code: string) {
+export async function paint(code: string, lang: "json" | "html" = "json") {
+  const themes = { light: "github-light", dark: "github-dark" };
+  if (lang === "html") {
+    // The HTML grammar includes the languages embedded in style and script tags.
+    await highlighter.loadLanguage(import("@shikijs/langs/html"));
+    return highlighter.codeToHtml(code, { lang, themes, tabindex: false });
+  }
   const lines = code.split("\n");
   return highlighter.codeToHtml(code, {
-    lang: "json",
-    themes: { light: "github-light", dark: "github-dark" },
+    lang,
+    themes,
     transformers: [
       {
         line(node, number) {

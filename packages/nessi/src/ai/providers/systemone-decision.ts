@@ -1,3 +1,6 @@
+import { runRequest, type RequestHooks } from "../hooks.js";
+import { priced, type Pricing } from "../pricing.js";
+import { modelCatalog, type ModelCatalog } from "../models.js";
 import { endpointURL } from "../shared/request-options.js";
 import type {
   ChoiceQuestion,
@@ -13,9 +16,11 @@ import type {
 } from "../decision.js";
 import { assertHeaderValues, formatConnectionError, parseRetryAfterMs, readErrorBody, runtimeErrorCode } from "../shared/errors.js";
 import { reportedCost } from "../shared/usage.js";
-import type { CostReader, TransportReport } from "../types.js";
+import type { CostReader, TransportReport, Usage } from "../types.js";
 
 export type SystemOneDecisionOptions = {
+  pricing?: Pricing;
+  hooks?: RequestHooks<DecisionRequest<DecisionQuestions>>;
   readCost?: CostReader;
   /** Base URL including `/v1`; `/systemone` is appended. */
   baseURL: string;
@@ -110,7 +115,7 @@ const readBody = async (response: Response, onFirstByte: () => void, signal?: Ab
  * Typed decisions from any model behind the System One `/v1/systemone` API, such as
  * self-hosted Clef or Kev servers, or a hosted Jev endpoint.
  */
-export const systemOneDecision = (model: string, options: SystemOneDecisionOptions): DecisionProvider => {
+export const systemOneDecision = (model: string, options: SystemOneDecisionOptions): DecisionProvider & ModelCatalog => {
   const headers: Record<string, string> = { ...options.headers };
   if (options.apiKey) {
     for (const key of Object.keys(headers)) if (key.toLowerCase() === "authorization") delete headers[key];
@@ -122,6 +127,7 @@ export const systemOneDecision = (model: string, options: SystemOneDecisionOptio
 
   async function decide<const TQuestions extends DecisionQuestions>(
     { state, questions, images, signal, onTransport }: DecisionRequest<TQuestions>,
+    noteUsage: (usage: Usage) => void,
   ): Promise<DecisionResult<TQuestions>> {
     signal?.throwIfAborted();
     assertHeaderValues(name, headers);
@@ -171,6 +177,12 @@ export const systemOneDecision = (model: string, options: SystemOneDecisionOptio
         throw new Error(`${name} ${response.status}: ${decisionErrorMessage(parsed) ?? (text || response.statusText)}`);
       }
 
+      const rawUsage = isRecord(parsed) && isRecord(parsed.usage) ? parsed.usage : undefined;
+      const input = typeof rawUsage?.input_tokens === "number" ? rawUsage.input_tokens : 0;
+      const output = typeof rawUsage?.output_tokens === "number" ? rawUsage.output_tokens : 0;
+      const cost = reportedCost(rawUsage, options.readCost);
+      const usage = priced({ input, output, total: input + output, ...(cost && { reportedCost: cost }) }, options.pricing);
+      if (rawUsage) noteUsage(usage);
       if (!isRecord(parsed) || !isRecord(parsed.answers)) throw new Error(`${name} returned a decision without answers.`);
       const result = parsed as SystemOneResponse & { answers: Record<string, unknown> };
 
@@ -181,14 +193,11 @@ export const systemOneDecision = (model: string, options: SystemOneDecisionOptio
         answers[id] = answer;
       }
 
-      const input = result.usage?.input_tokens ?? 0;
-      const output = result.usage?.output_tokens ?? 0;
-      const cost = reportedCost(result.usage, options.readCost);
       return {
         model: typeof result.model === "string" ? result.model : model,
         // Each answer was validated against its question above.
         answers: answers as DecisionAnswers<TQuestions>,
-        usage: { input, output, total: input + output, ...(cost && { cost }) },
+        usage,
         raw: result,
       };
     } finally {
@@ -200,5 +209,15 @@ export const systemOneDecision = (model: string, options: SystemOneDecisionOptio
     }
   }
 
-  return { name, model, decide };
+  const info = { name, model, pricing: options.pricing };
+  return {
+    ...info, ...modelCatalog(options),
+    decide(request) {
+      return runRequest(info, request, "decision", options.hooks, (next, noteUsage) => {
+        // The original question set determines the caller's typed answer keys and choices.
+        if (next.questions !== request.questions) throw Error("Decision hooks cannot replace questions");
+        return decide({ ...next, questions: request.questions }, noteUsage);
+      });
+    },
+  };
 };

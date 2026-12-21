@@ -237,6 +237,40 @@ describe("nessi resume of unresolved tool calls", () => {
     expect(events.at(-1)).toMatchObject({ type: "loop_end", reason: "stop" });
   });
 
+  for (const kind of ["approval", "client"] as const) {
+    it(`does not repeat an effect when a nested ${kind} response is seeded on resume`, async () => {
+      const store = memoryStore();
+      let effects = 0;
+      const tool = defineTool({ name: "work", description: "Work", inputSchema: z.object({}) })
+        .server(async (_, ctx) => {
+          effects++;
+          return kind === "approval" ? ctx.requestApproval("Continue?") : ctx.requestClientTool("pick", {});
+        });
+      const provider = mockProvider([
+        { type: "tool_call", callId: "c1", name: "work", args: {} },
+        { type: "usage", usage: { input: 1, output: 1, total: 2 }, finishReason: "tool_use" },
+      ]);
+      const opts = { store, systemPrompt: "sys", tools: [tool] };
+      const first = nessi({ ...opts, provider, input: "go" });
+      const callId = `c1-${kind}-0`;
+      for await (const event of first) {
+        if (event.type === "tool_action_request") {
+          expect(event.callId).toBe(callId);
+          first.abort();
+        }
+      }
+      expect(effects).toBe(1);
+      const resumed = nessi({ ...opts, provider: doneProvider() });
+      resumed.push(kind === "approval"
+        ? { type: "approval_response", callId, approved: true }
+        : { type: "tool_result", callId, result: "ok" });
+      await collectEvents(resumed);
+      expect(effects).toBe(1);
+      expect((await store.load()).find(e => e.message.role === "tool_result")?.message)
+        .toMatchObject({ callId: "c1", reason: "not_returned" });
+    });
+  }
+
   it("runs the interrupted call again when its tool is marked safe to replay", async () => {
     const store = await storeWithHistory(historyWithTwoCalls());
     const ran: string[] = [];

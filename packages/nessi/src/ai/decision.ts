@@ -1,3 +1,5 @@
+import type { Pricing } from "./pricing.js";
+import type { ModelCatalog } from "./models.js";
 import type { TransportReport, Usage } from "./types.js";
 
 // ----------------------------------------------------------------------------
@@ -114,7 +116,8 @@ export type DecisionResult<TQuestions extends DecisionQuestions> = {
   raw: SystemOneResponse;
 };
 
-export type DecisionProvider = {
+export type DecisionProvider = Partial<ModelCatalog> & {
+  pricing?: Pricing;
   name: string;
   model: string;
   decide<const TQuestions extends DecisionQuestions>(

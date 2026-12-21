@@ -1,3 +1,7 @@
+import type { Pricing } from "./pricing.js";
+import type { RequestHooks } from "./hooks.js";
+import type { ModelCatalog } from "./models.js";
+
 export type InputFilePart = { type: "file"; data: string; mediaType: string };
 export type ContentPart = string | { type: "text"; text: string } | InputFilePart;
 
@@ -51,7 +55,7 @@ export type UserMessage = {
   content: ContentPart[];
 };
 
-export type AssistantStopReason = "stop" | "tool_use" | "max_tokens" | "aborted" | "interrupted" | "error";
+export type AssistantStopReason = "stop" | "tool_use" | "max_tokens" | "aborted" | "interrupted" | "blocked" | "error";
 
 export type AssistantMessage = {
   role: "assistant";
@@ -90,7 +94,8 @@ export type ToolResultReason = ToolExecutionIssue["reason"] | "timeout" | "malfo
 export type Message = UserMessage | AssistantMessage | ToolResultMessage;
 
 /** Amount in major currency units. Applications choose the response field and conversion. */
-export type UsageCost = { amount: number; currency: string };
+export type Cost = { amount: number; currency: string };
+export type UsageCost = Cost;
 
 /** Optional mapping of a single response's raw usage snapshot to its reported cost. */
 export type CostReader = (usage: Readonly<Record<string, unknown>>) => UsageCost | undefined;
@@ -103,8 +108,13 @@ export type Usage = {
   cacheRead?: number;
   /** Part of input written to the prompt cache, when reported. */
   cacheWrite?: number;
-  /** Present on aggregates only if every request reported the same currency. */
+  audioSeconds?: number;
+  /** True when Nessi had to approximate the consumption. */
+  estimated?: boolean;
+  /** Reference cost at the configured prices. */
   cost?: UsageCost;
+  /** Charge returned by the gateway, independently of reference prices. */
+  reportedCost?: UsageCost;
   /** Part of `output` the model spent on reasoning. */
   reasoning?: number;
   total: number;
@@ -357,13 +367,14 @@ export type ProviderTimeouts = {
   idleMs?: number;
 };
 
-export type Provider = {
+export type Provider = Partial<ModelCatalog> & {
+  pricing?: Pricing;
   name: string;
   family: ProviderFamily;
   model: string;
   contextWindow?: number;
   capabilities: ProviderCapabilities;
-  /** The only request path. `complete(provider, request)` collects a stream into one result. */
+  /** The generation path. `complete(provider, request)` collects a stream into one result. */
   stream(request: GenerateRequest): AsyncIterable<StreamEvent>;
 };
 
@@ -391,6 +402,8 @@ export type OpenAICompat = {
 };
 
 export type OpenAICompatibleConfig = ProviderRequestDefaults & {
+  pricing?: Pricing;
+  hooks?: RequestHooks<GenerateRequest>;
   readCost?: CostReader;
   name: string;
   model: string;

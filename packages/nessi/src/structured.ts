@@ -1,3 +1,4 @@
+import { RequestBlockedError, RequestHookError } from "./ai/hooks.js";
 // ============================================================================
 // nessi.structured() - schema-valid task helper
 // ============================================================================
@@ -305,8 +306,9 @@ const directStructured = async <TOutput extends z.ZodType>(
     let result: GenerateResult;
     let reported: Usage | undefined;
     try {
-      result = await collectCompletion(options.provider, request, usage => { reported = usage; });
+      result = await collectCompletion(options.provider, request, usage => { reported = usage; }, false, options.hooks, { kind: "structured", loopId });
     } catch (error) {
+      if (error instanceof RequestBlockedError || error instanceof RequestHookError) throw error;
       generationMs += Math.max(0, Date.now() - requestStartedAt);
       // Provider failures surface as StructuredOutputError with the ProviderError as cause.
       const code = options.signal?.aborted ? "aborted" : "loop_failed";

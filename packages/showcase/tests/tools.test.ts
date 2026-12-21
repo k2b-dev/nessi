@@ -79,7 +79,9 @@ test("browser tools are individually enabled and only JavaScript needs a client 
     "run_javascript",
   ]);
   expect(javascriptInput.safeParse({ code: "return 42\u202e" }).success).toBe(false);
-  expect(javascriptInput.safeParse({ code: "x".repeat(6001) }).success).toBe(false);
+  expect(tools[0].def.description).toContain("ui.render");
+  expect(javascriptInput.safeParse({ code: "x".repeat(16000) }).success).toBe(true);
+  expect(javascriptInput.safeParse({ code: "x".repeat(16001) }).success).toBe(false);
 });
 
 test("text artifacts keep their content and filename, with no paths or direction overrides", () => {
@@ -143,6 +145,8 @@ test("the discovery prompt explains the protocol without revealing the example o
   expect(prompt).toContain("search_tools");
   expect(prompt).toContain("load_tools");
   expect(prompt).not.toContain("day-progress.json");
+  expect(prompt).toContain("HTML preview");
+  expect(systemFor({ kind: "agent", context: { ...context, javascript: false } })).not.toContain("HTML preview");
   for (const { def } of toolCatalog(context)) expect(prompt).not.toContain(def.name);
   const direct = systemFor({ kind: "agent", context: { ...context, discovery: false } });
   expect(direct).not.toContain("search_tools");

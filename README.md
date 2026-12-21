@@ -23,7 +23,7 @@ bun add @k2b/nessi
 | [Structured output](packages/nessi/README.md#structured-output) | Give `nessi.structured()` a Zod schema and get a typed result. |
 | [Tools and approvals](packages/nessi/README.md#recovery-and-approvals) | Define a tool with `defineTool()`. Decide which actions need a person’s approval. |
 | [Context management](packages/nessi/README.md#compaction) | Summarize older messages or let the agent [hide and reread tool results](packages/nessi/README.md#built-in-tools). |
-| [Usage and cost](packages/nessi/README.md#usage-and-reported-costs) | Track tokens and reported costs across a run, including summaries. Your app sets and enforces the budget. |
+| [Usage and cost](packages/nessi/README.md#usage-and-reported-costs) | Compare estimates with gateway charges, including summaries and audio. |
 | [Decisions](packages/nessi/README.md#decision-models) | Route a ticket, answer a yes/no question, or score an input with a System One model. |
 | [Transcription](packages/nessi/README.md#audio-transcription) | Transcribe an audio file or [stream live audio](packages/nessi/README.md#live-transcription) to a vLLM server. |
 
@@ -90,6 +90,35 @@ stopped. If the refund might already have gone through, Nessi reports
 
 [Approval and recovery guide](packages/nessi/README.md#recovery-and-approvals)
 
+## Request hooks and budgets
+
+**Nessi tracks usage and estimates costs. Your application decides when to stop.**
+
+For a daily allowance, let each call start while the user has credit.
+Set `pricing` on the provider and pass these hooks to `nessi()`. Here,
+`ledger` is your application's daily spending record for one user.
+
+```ts
+import type { ProviderRequest, RequestHooks } from "@k2b/nessi";
+
+const hooks: RequestHooks<ProviderRequest, { reason: "daily_limit" }> = {
+  async beforeRequest() {
+    if ((await ledger.remainingToday()) <= 0) {
+      return { action: "stop", meta: { reason: "daily_limit" } };
+    }
+  },
+  async afterRequest({ requestId, usage }) {
+    const charge = usage?.reportedCost ?? usage?.cost;
+    if (charge?.currency === "EUR") await ledger.recordOnce(requestId, charge.amount);
+  },
+};
+```
+
+This example assumes both prices use euros. Nessi estimates spending on a best-effort basis.
+A running call can take spending over the limit, and several calls can run
+at once. The next request ends the loop with `reason: "blocked"`.
+[Pricing and hook reference](packages/nessi/README.md#usage-and-reported-costs)
+
 ## Development
 
 ```sh
@@ -105,6 +134,9 @@ Install the [Nessi skill](skills/nessi/SKILL.md) with
 `bunx skills add https://github.com/k2b-dev/nessi`.
 
 ## Upgrading
+
+In Nessi 5, `usage.cost` uses your configured rates. Gateway charges move
+to `usage.reportedCost`. See the [4.x migration guide](packages/nessi/MIGRATION-5.md).
 
 Nessi 4 groups [context options](packages/nessi/README.md#upgrading-from-30)
 under `context`. Move the top-level options there when upgrading from 3.0.

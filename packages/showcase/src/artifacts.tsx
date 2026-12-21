@@ -1,3 +1,4 @@
+import { Preview } from "./preview";
 import type { ApprovalChoice } from "./session";
 import { createSignal, For, onCleanup, Show } from "solid-js";
 import {
@@ -9,6 +10,7 @@ import {
   FileText,
   GitCompare,
   ShieldCheck,
+  X,
 } from "lucide-solid";
 import { diffLines } from "diff";
 import type { LocalFile, Output } from "./local-files";
@@ -42,7 +44,8 @@ export function Approval(p: {
       <p>
         Nessi runs code in an isolated browser sandbox without network or page access.
         It can read this chat’s files and create or delete generated files.
-        Results go straight to the model and may include file contents.
+        Results go to the model and may include file contents. Interactive previews run in a separate
+        sandbox. Only include data you trust in a preview. Local history saves its source.
       </p>
       <Show when={p.names.length}>
         <p><bdi>{p.names.join(" · ")}</bdi></p>
@@ -103,8 +106,14 @@ export function Artifact(p: { tool: ToolRecord }) {
   return null;
 }
 
-export function LocalOutput(p: { item: Output; files: LocalFile[] }) {
+export function LocalOutput(p: {
+  item: Output;
+  files: LocalFile[];
+  live: boolean;
+  detach?: (id: string) => void;
+}) {
   const item = p.item;
+  if (item.kind === "preview") return <Preview source={item.source} live={p.live} />;
   if (item.kind === "chart") return <Plot {...item.chart} />;
   if (item.kind === "diff") return <Comparison before={item.before} after={item.after} />;
   if (item.kind === "deleted")
@@ -122,12 +131,20 @@ export function LocalOutput(p: { item: Output; files: LocalFile[] }) {
         </small>
       }
     >
-      {(f) => <DownloadCard name={item.name} content={f().file} />}
+      {(f) => (
+        <DownloadCard
+          name={item.name}
+          content={f().file}
+          remove={() => p.detach?.(item.id)}
+          disabled={!p.detach}
+        />
+      )}
     </Show>
   );
 }
 
-function DownloadCard({ name, content }: { name: string; content: string | File }) {
+function DownloadCard(p: { name: string; content: string | File; remove?: () => void; disabled?: boolean }) {
+  const { name, content } = p;
   return (
     <section class="artifact attachment">
       <FileText />
@@ -136,6 +153,9 @@ function DownloadCard({ name, content }: { name: string; content: string | File 
         <Download />
         <span>Download</span>
       </button>
+      <Show when={p.remove}>
+        <button class="ib" disabled={p.disabled} aria-label={"Remove " + name} onClick={p.remove}><X /></button>
+      </Show>
     </section>
   );
 }

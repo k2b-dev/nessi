@@ -16,9 +16,9 @@ test("costs are opt-in and cache writes are subsets of the prompt", async () => 
       choices: [{ message: { content: "ok" } }],
       usage: { units: 15, cost: 50, prompt_tokens: 10, completion_tokens: 2, prompt_tokens_details: { cached_tokens: 3, [key]: 5 } },
     }));
-    expect((await chat()).usage).not.toHaveProperty("cost");
+    expect((await chat()).usage).not.toHaveProperty("reportedCost");
     expect((await chat(readCost)).usage).toEqual({
-      input: 10, output: 2, total: 12, cacheRead: 3, cacheWrite: 5, cost: { amount: 0.015, currency: "GBP" },
+      input: 10, output: 2, total: 12, cacheRead: 3, cacheWrite: 5, reportedCost: { amount: 0.015, currency: "GBP" },
     });
   }
 });
@@ -46,11 +46,11 @@ test("decision and file transcription read costs from their raw usage, including
   const result = await systemOneDecision("model", options).decide({
     state: "text", questions: { flag: { type: "noul", instructions: "yes?" } },
   });
-  expect(result.usage.cost).toEqual({ amount: 0, currency: "GBP" });
+  expect(result.usage.reportedCost).toEqual({ amount: 0, currency: "GBP" });
   stubFetch(() => Response.json({ text: "hello", usage: { units: 100 } }));
   const file = new Blob(["hello"]);
   expect(await openAICompatibleTranscription("model", options).transcribe({ file }))
-    .toEqual({ text: "hello", cost: { amount: 0.1, currency: "GBP" } });
+    .toEqual({ text: "hello", usage: { input: 0, output: 0, total: 0, reportedCost: { amount: 0.1, currency: "GBP" } } });
   expect(await openAICompatibleTranscription("model", config).transcribe({ file })).toEqual({ text: "hello" });
 });
 

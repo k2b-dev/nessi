@@ -1,63 +1,16 @@
 import type { NessiIssue, OutboundEvent, ServerTool, SessionStore, Tool, ToolCallBlock, ToolContext, ToolExecutionIssue, ToolResultMessage } from "./types.js";
 import { within, type Actions } from "./actions.js";
-import { toolToSpec } from "./tools.js";
+import { validationFeedback } from "./tool-validation.js";
 import { toErrorMessage } from "./utils.js";
 
 class ToolExecutionFailure extends Error {
   readonly issue: ToolExecutionIssue;
 
-  constructor(issue: ToolExecutionIssue) {
-    super(issue.message);
+  constructor(issue: ToolExecutionIssue, feedback = issue.message) {
+    super(feedback);
     this.name = "ToolExecutionFailure";
     this.issue = issue;
   }
-}
-
-const formatDebugJson = (value: unknown, maxLength = 2400) => {
-  try {
-    const text = JSON.stringify(value, null, 2) ?? String(value);
-    if (text.length <= maxLength) return text;
-    return `${text.slice(0, maxLength)}\n... truncated`;
-  } catch {
-    return String(value);
-  }
-}
-
-const formatToolValidationError = (tool: Tool, args: unknown, error: { issues: unknown[] }) => {
-  const issues = error.issues.length > 0
-    ? error.issues
-        .map((rawIssue, index) => {
-          const issue = rawIssue as {
-            path?: unknown;
-            code?: unknown;
-            message?: unknown;
-            expected?: unknown;
-            input?: unknown;
-          };
-          const path = Array.isArray(issue.path) && issue.path.length > 0 ? issue.path.join(".") : "(root)";
-          const code = typeof issue.code === "string" ? issue.code : "unknown";
-          const message = typeof issue.message === "string" ? issue.message : "Validation failed";
-          const expected = typeof issue.expected === "string" ? `, expected ${issue.expected}` : "";
-          const received = Object.prototype.hasOwnProperty.call(issue, "input")
-            ? `, received ${formatDebugJson(issue.input, 200).replace(/\s+/g, " ")}`
-            : "";
-          return `${index + 1}. ${path}: ${message} [${code}${expected}${received}]`;
-        })
-        .join("\n")
-    : "No detailed issues reported.";
-
-  return [
-    `Validation error for tool "${tool.def.name}"`,
-    "",
-    "Issues:",
-    issues,
-    "",
-    "Received args:",
-    formatDebugJson(args),
-    "",
-    "Expected input schema:",
-    formatDebugJson(toolToSpec(tool).inputSchema),
-  ].join("\n");
 }
 
 export const toolExecutionIssue = (
@@ -90,8 +43,8 @@ function validateInput(tool: Tool, id: string, args: unknown) {
   const parsed = tool.def.inputSchema.safeParse(args);
   if (parsed.success) return parsed.data;
   throw new ToolExecutionFailure(toolExecutionIssue(
-    "input_validation_failed", formatToolValidationError(tool, args, parsed.error), { id, name: tool.def.name },
-  ));
+    "input_validation_failed", `Validation error for tool "${tool.def.name}": ${parsed.error.message}`, { id, name: tool.def.name },
+  ), validationFeedback(tool, args, parsed.error.issues));
 }
 
 function validateOutput(tool: Tool, id: string, value: unknown, nested = false) {
@@ -191,9 +144,9 @@ export async function* executeTool(
   const tool = tools.get(call.name);
   let input: unknown = call.args;
   const base = { role: "tool_result" as const, callId: call.id, name: call.name };
-  const fail = (issue: NessiIssue): Outcome => ({
+  const fail = (issue: NessiIssue, result = issue.message): Outcome => ({
     input, issue, message: {
-      ...base, result: issue.message, isError: true,
+      ...base, result, isError: true,
       reason: issue.kind === "tool_execution_error" ? issue.reason : "timeout",
     },
   });
@@ -247,7 +200,7 @@ export async function* executeTool(
   } catch (error) {
     parent.throwIfAborted();
     if (error === deadline.signal.reason && deadline.signal.aborted) return fail(toolTimeoutIssue(call, timeoutMs || 0));
-    if (error instanceof ToolExecutionFailure) return fail(error.issue);
+    if (error instanceof ToolExecutionFailure) return fail(error.issue, error.message);
     throw error;
   } finally {
     clearTimeout(timer);

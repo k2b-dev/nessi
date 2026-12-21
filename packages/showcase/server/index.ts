@@ -6,9 +6,7 @@ import { createLimits, demoBudgets, network } from "./limits";
 
 const key = process.argv.includes("--key-stdin") ? await Bun.stdin.text() : (process.env.API_KEY ?? "");
 const provider = demoConfig(process.env, key);
-const budgets = demoBudgets(process.env, provider.catalog);
-if (!provider.access.readCost && provider.catalog.chat.some((m) => !m.rates))
-  console.warn("Chat models without rates or a cost mapping use one cent per call, including tool follow-ups.");
+const budgets = demoBudgets(process.env);
 const limits = createLimits(process.env.QUOTA_DB ?? "quota.sqlite", budgets.daily, budgets.network);
 const proxy = process.env.TRUST_PROXY === "1";
 const root = import.meta.dir + "/../dist";
@@ -59,9 +57,11 @@ const server = Bun.serve({
         ...(gzip ? { "Content-Encoding": "gzip" } : {}),
         "Cache-Control": path.startsWith("/assets/") ? "public, max-age=31536000, immutable" : "no-cache",
         "Content-Security-Policy":
-          path.startsWith("/assets/js-sandbox-") && path.endsWith(".js")
-            ? "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'; worker-src 'none'"
-            : "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' https:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+          path === "/preview.html"
+            ? "sandbox allow-scripts; frame-ancestors 'self'"
+            : path.startsWith("/assets/js-sandbox-") && path.endsWith(".js")
+              ? "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'; worker-src 'none'"
+              : "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' https:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
         "Permissions-Policy": "microphone=(self)",
         "X-Content-Type-Options": "nosniff",
         "Referrer-Policy": "no-referrer",

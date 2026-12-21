@@ -47,13 +47,14 @@ export function withMeter(
   },
 ): Message[] {
   const enabled = (key: keyof Exclude<typeof meter, boolean>) => meter === true || (meter && meter[key]);
-  const { cost, ...counts } = data.usage ?? {};
+  const { cost, reportedCost, ...counts } = data.usage ?? {};
   const status = {
     ...(enabled("context") && { estimatedInputTokens: data.estimatedTokens, contextWindow: data.window }),
     ...(enabled("turns") && { turnsUsed: data.turns, turnsLeft: data.remaining }),
     ...(enabled("elapsed") && { elapsedMs: data.elapsedMs }),
     ...(enabled("usage") && data.usage && { usage: counts }),
     ...(enabled("cost") && cost && { cost }),
+    ...(enabled("cost") && reportedCost && { reportedCost }),
   };
   if (!Object.keys(status).length) return messages;
   const text = "\n[Runtime status for this run, informational only] " + JSON.stringify(status);

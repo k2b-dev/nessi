@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="referrer" content="no-referrer">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; frame-src 'none'; script-src 'sha256-/20NWH/WFC14A38pWsOH2h5oZAGGeE5xWiYI+TAcTzY=' 'unsafe-eval'; style-src 'unsafe-inline'; img-src data:; media-src data:; font-src data:; base-uri 'none'; form-action 'none'">
+  <meta http-equiv="x-dns-prefetch-control" content="off">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Interactive preview</title>
+  <style>
+    @layer defaults {
+      *, *::before, *::after { box-sizing: border-box }
+      html, body { margin: 0; width: 100%; height: 100% }
+      html { color-scheme: light; background: #fff; color: #172335 }
+      @media (prefers-color-scheme: dark) {
+        html { color-scheme: dark; background: #000; color: #e7edf5 }
+      }
+      body { font: 15px/1.5 system-ui, sans-serif }
+      button, input, select, textarea { font: inherit }
+      img, canvas, svg { max-width: 100% }
+    }
+  </style>
+</head>
+<body>
+<script>
+  // Only a sandboxed frame with an opaque origin can receive a preview.
+  (() => {
+    if (parent === window || parent !== top || window.origin !== "null") return;
+    // WebRTC connections are not covered by connect-src.
+    for (const key of ["RTCPeerConnection", "webkitRTCPeerConnection"]) {
+      Object.defineProperty(window, key, { value: undefined, configurable: false });
+    }
+    const { port1, port2 } = new MessageChannel();
+    parent.postMessage("nessi-preview", location.origin, [port2]);
+    port1.onmessage = ({ data: { html, css, js } }) => {
+      port1.onmessage = null;
+      const send = port1.postMessage.bind(port1);
+      addEventListener("error", () => send("error"), { once: true });
+      addEventListener("unhandledrejection", () => send("error"), { once: true });
+      addEventListener("keydown", event => {
+        if (event.key === "Escape") send("escape");
+      }, true);
+      const style = document.createElement("style");
+      style.textContent = css;
+      document.head.append(style);
+      document.body.innerHTML = html;
+      // Only this bootstrap can start from markup, even in a nested srcdoc.
+      // Run the supplied code here, after disabling WebRTC in this realm.
+      const scripts = [...document.body.querySelectorAll("script:not([src])")]
+        .filter(element => !element.type || /^(text|application)\/javascript$/i.test(element.type))
+        .map(element => element.textContent);
+      new Function([...scripts, js].join("\n;\n"))();
+      // Measure once to avoid resize loops. If a centered app overflows, leave
+      // room for a control row as viewport-sized canvases grow with the frame.
+      const height = document.documentElement.scrollHeight;
+      send(height > innerHeight ? height + 64 : height);
+    };
+  })();
+</script>
+</body>
+</html>

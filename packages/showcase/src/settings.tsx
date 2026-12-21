@@ -14,7 +14,7 @@ import {
   Trash,
   X,
 } from "lucide-solid";
-import { defaultCompaction, defaultSystem, maxPrompt } from "../models";
+import { maxPrompt } from "../models";
 import { dictationLanguages, transcriptionLanguage, type Settings } from "./playground";
 import { IconButton, Picker } from "./controls";
 
@@ -140,6 +140,21 @@ export function General(p: {
           <i />
         </button>
       </div>
+      <div class="setting-row">
+        <div>
+          <b>Follow-up suggestions</b>
+          <small>Use one extra call to the same model after an Agent reply. Counts toward your budget.</small>
+        </div>
+        <button
+          class="switch"
+          role="switch"
+          aria-checked={p.prefs.suggestions}
+          aria-label="Follow-up suggestions"
+          onClick={() => p.update({ suggestions: !p.prefs.suggestions })}
+        >
+          <i />
+        </button>
+      </div>
       <div class="setting-row language-row">
         <div>
           <b>Dictation language</b>
@@ -205,49 +220,42 @@ export function General(p: {
     </div>
   );
 }
+const promptFields = [
+  { id: "systemPrompt", name: "System prompt", hint: "Guides Agent and Generate responses." },
+  {
+    id: "compactPrompt",
+    name: "Compaction prompt",
+    hint: "Guides every summary, including automatic compaction.",
+  },
+  {
+    id: "followUpPrompt",
+    name: "Follow-up prompt",
+    hint: "Suggests a next message using excerpts from the last exchange. Turn suggestions on or off in General.",
+  },
+] as const;
+
 export function Prompts(p: {
-  system: string;
-  compact: string;
-  setSystem: (v: string) => void;
-  setCompact: (v: string) => void;
+  values: Record<(typeof promptFields)[number]["id"], string>;
+  update: (changes: Partial<Settings>) => void;
 }) {
   return (
     <div class="pane-body">
-      <p>Changes apply to your next request.</p>
-      <For
-        each={[
-          {
-            name: "System prompt",
-            id: "systemPrompt",
-            hint: "Guides Agent and Generate responses.",
-            value: () => p.system,
-            set: p.setSystem,
-            reset: defaultSystem,
-          },
-          {
-            name: "Compaction prompt",
-            id: "compactPrompt",
-            hint: "Extra guidance for every summary, including automatic compaction.",
-            value: () => p.compact,
-            set: p.setCompact,
-            reset: defaultCompaction,
-          },
-        ]}
-      >
+      <p>Changes are saved in this browser and apply to your next request.</p>
+      <For each={promptFields}>
         {(field) => (
           <div class="prompt-editor">
             <div>
               <label for={field.id}>{field.name}</label>
-              <button class="reset" onClick={() => field.set(field.reset)}>
+              <button class="reset" aria-label={`Reset ${field.name}`} onClick={() => p.update({ [field.id]: null })}>
                 <RotateCcw />
                 Reset
               </button>
             </div>
             <textarea
               id={field.id}
-              rows="4"
-              value={field.value()}
-              onInput={(e) => field.set(e.currentTarget.value)}
+              rows={field.id === "followUpPrompt" ? 7 : 3}
+              value={p.values[field.id]}
+              onInput={(e) => p.update({ [field.id]: e.currentTarget.value })}
               maxlength={maxPrompt}
               spellcheck={false}
             />
@@ -255,8 +263,37 @@ export function Prompts(p: {
           </div>
         )}
       </For>
-      <div class="setting-foot">Saved in this tab until reload.</div>
     </div>
+  );
+}
+
+function PercentSlider(p: {
+  label: string;
+  name: string;
+  description?: string;
+  min: number;
+  max: number;
+  value: number;
+  update: (ratio: number) => void;
+}) {
+  const percent = () => Math.round(p.value * 100);
+  return (
+    <label class="threshold">
+      {p.label}
+      <input
+        type="range"
+        min={p.min}
+        max={p.max}
+        step="5"
+        aria-label={p.name}
+        aria-describedby={p.description}
+        aria-valuetext={percent() + "%"}
+        style={{ "--fill": ((percent() - p.min) * 100) / (p.max - p.min) + "%" }}
+        value={percent()}
+        onInput={(e) => p.update(e.currentTarget.valueAsNumber / 100)}
+      />
+      <b>{percent()}%</b>
+    </label>
   );
 }
 
@@ -297,38 +334,15 @@ export function ContextSettings(p: {
               </button>
             </div>
             <Show when={key === "automatic" && p.prefs.automatic}>
-              <label class="threshold">
-                Start at{" "}
-                <input
-                  type="range"
-                  min="10"
-                  max="95"
-                  step="5"
-                  aria-label="Compaction threshold"
-                  value={Math.round(p.prefs.threshold * 100)}
-                  onInput={(e) => p.update({ threshold: e.currentTarget.valueAsNumber / 100 })}
-                />
-                <b>{Math.round(p.prefs.threshold * 100)}%</b>
-              </label>
+              <PercentSlider label="Start at" name="Compaction threshold" min={10} max={95}
+                value={p.prefs.threshold} update={(threshold) => p.update({ threshold })} />
             </Show>
           </>
         )}
       </For>
-      <label class="threshold">
-        Keep recent
-        <input
-          type="range"
-          min="0"
-          max="100"
-          step="5"
-          aria-label="Keep recent context"
-          aria-describedby="recent-budget"
-          aria-valuetext={Math.round(p.prefs.keepRecentRatio * 100) + "%"}
-          value={Math.round(p.prefs.keepRecentRatio * 100)}
-          onInput={(e) => p.update({ keepRecentRatio: e.currentTarget.valueAsNumber / 100 })}
-        />
-        <b>{Math.round(p.prefs.keepRecentRatio * 100)}%</b>
-      </label>
+      <PercentSlider label="Keep recent" name="Keep recent context" min={0} max={100}
+        description="recent-budget" value={p.prefs.keepRecentRatio}
+        update={(keepRecentRatio) => p.update({ keepRecentRatio })} />
       <small id="recent-budget">
         {p.prefs.keepRecentRatio
           ? `Keep about ${Math.floor(p.windowTokens * p.prefs.keepRecentRatio).toLocaleString("en-US")} tokens of recent conversation in full. Summarize older exchanges.`

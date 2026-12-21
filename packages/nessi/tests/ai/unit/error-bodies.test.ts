@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import { complete, openAICompatible, openAICompatibleTranscription, systemOneDecision } from "../../../src/ai/index.js";
 import { endpoint, ENDPOINT_NAMES } from "../helpers/endpoints.js";
 import type { Provider, ProviderTimeouts, StreamEvent } from "../../../src/ai/types.js";
@@ -67,11 +67,18 @@ describe("streaming error bodies", () => {
     }
 
     it(`${name} keeps the first-byte deadline absolute when headers arrive late`, async () => {
-      stubFetch(() => new Promise<Response>((resolve) => setTimeout(() => resolve(stalledErrorBody()), 60)));
-      const startedAt = Date.now();
-      await bounded(streamIssues(create({ firstByteMs: 100 })));
-      // Headers at 60 ms leave 40 ms of the budget for the body; restarting it would end near 160 ms.
-      expect(Date.now() - startedAt).toBeLessThan(140);
+      // Leave 10 ms for the body. A restarted deadline would outlast bounded() by seconds.
+      const clock = spyOn(Date, "now").mockReturnValue(0);
+      try {
+        stubFetch(() => {
+          clock.mockReturnValue(9_990);
+          return stalledErrorBody();
+        });
+        const issues = await bounded(streamIssues(create({ firstByteMs: 10_000 })));
+        expect(issues).toEqual([expect.objectContaining({ kind: "provider_error", message: expect.stringContaining("503") })]);
+      } finally {
+        clock.mockRestore();
+      }
     });
 
     it(`${name} stream stops reading an endless error body`, async () => {

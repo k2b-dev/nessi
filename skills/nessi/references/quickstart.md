@@ -6,7 +6,8 @@ Use the root package when the app needs a managed agent loop with tools, storage
 
 The provider layer gives applications a common `Provider` interface with:
 
-- `stream(request)` for streaming generation, the only request path
+- `stream(request)` for streaming generation
+- `listModels({ signal, timeoutMs })` for model discovery on built-in adapters
 - `complete(provider, request)` from `@k2b/nessi/ai` for one-shot generation; it collects the stream
 
 The provider layer does not run an agent loop, persist messages, or execute tools.

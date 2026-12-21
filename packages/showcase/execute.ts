@@ -30,10 +30,11 @@ import {
   values,
   type Run,
   type Access,
+  type Activity,
   type Chunk,
 } from "./models";
 
-export function chatProvider(access: Access, model: string, reasoningEffort?: ReasoningEffort) {
+export function chatProvider(access: Access, model: string, reasoningEffort?: ReasoningEffort): Provider {
   return openAICompatible({
     ...access,
     name: "gateway",
@@ -121,22 +122,23 @@ export async function* execute(
   if (kind === "file" || kind === "live") {
     if (!pcm) throw Error("Missing audio");
     seconds = pcm.byteLength / (sampleRate * 2);
-    const result = await openAICompatibleTranscription(model, access).transcribe({
+    const result = await openAICompatibleTranscription(model, { ...access, ...billing.options(true) }).transcribe({
+      audioSeconds: seconds,
       file: wav(pcm),
       filename: "audio.wav",
       language: run.language,
       signal,
     });
-    billing.record(result.cost, { seconds });
+    seconds = result.usage?.audioSeconds ?? seconds;
+    usage = result.usage;
     yield text(result.text.trim());
   } else if (protocol(kind) === "decision") {
-    const result = await systemOneDecision(model, access).decide({
+    const result = await systemOneDecision(model, { ...access, ...billing.options() }).decide({
       state: prompt,
       questions: { result: questionFor(run) },
       signal,
     });
     usage = validUsage(result.usage);
-    billing.record(result.usage.cost, usage);
     const answer = result.answers.result;
     const levels = values(run.criteria);
     const scores =
@@ -169,9 +171,9 @@ export async function* execute(
       const summaryModel = summary?.model ?? modelInfo;
       const summaryProvider = summary ? billing.wrap(summary.provider, summary.model) : provider;
       const compaction = () => {
-        // The first call is already reserved. A summary still needs a follow-up answer.
+        // The first call already counts against the minute limit. A summary still needs a follow-up answer.
         const available = (access.remainingFollowups?.() ?? Infinity) + (billing.calls() === 0 ? 1 : 0);
-        if (!run.compact && available < 2) throw Error("Last demo call reserved for the answer");
+        if (!run.compact && available < 2) throw Error("Last call this minute needed for the answer");
         return {
           provider: summaryModel
             ? { ...summaryProvider, contextWindow: limitsFor(summaryModel).window }
@@ -200,6 +202,7 @@ export async function* execute(
               // Leave the last step for a final answer, including on direct connections.
               tools: () => turns < maxAgentTurns - 1 ? tools : [],
               maxTurns: maxAgentTurns,
+              toolArgsPreview: true,
               context: {
                 ...context,
                 meter: cfg?.meter,
@@ -217,6 +220,7 @@ export async function* execute(
       let previousCalls = 0;
 
       let separateTurn = false;
+      let activity: Activity | undefined;
       const blocks = new Set<string>();
       for await (const event of stream) {
         signal.throwIfAborted();
@@ -229,13 +233,25 @@ export async function* execute(
           yield { type: "error", reason: event.issue.kind === "timeout" ? "timeout" : "provider" };
           return;
         }
+        // Forward transitions only. Reasoning and provisional tool arguments stay private.
+        if (event.type === "tool_args_delta" || (event.type === "block_start" && event.kind !== "text")) {
+          const next = event.type === "block_start" && event.kind === "thinking"
+            ? "thinking"
+            : event.name === "run_javascript" ? "javascript" : "tool";
+          if (activity !== next) {
+            activity = next;
+            yield { type: "activity", activity };
+          }
+        }
         if (event.type === "block_start" && event.kind === "text") blocks.add(event.blockId);
         if (event.type === "turn_start") {
+          activity = undefined;
           turns++;
           separateTurn = visible;
           truncated = false;
         }
         if (event.type === "block_delta" && blocks.has(event.blockId) && event.delta) {
+          if (event.delta.trim()) activity = undefined;
           yield text(separateTurn ? "\n\n" + event.delta : event.delta);
           separateTurn = false;
         }

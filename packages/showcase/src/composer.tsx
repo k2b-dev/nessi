@@ -11,7 +11,6 @@ import {
   SlidersHorizontal,
   X,
 } from "lucide-solid";
-import { javascriptAPI } from "../agent";
 import type { Settings } from "./playground";
 import type { Turn } from "./stream";
 import { Disclosure, IconButton } from "./controls";
@@ -134,7 +133,7 @@ function Popover(p: {
 const groups = [
   ["discovery", "search_tools", "Find tools by keyword."],
   ["discovery", "load_tools", "Load tools into this chat."],
-  ["javascript", "run_javascript", "Calculate, work with files, plot charts and compare text."],
+  ["javascript", "run_javascript", "Work with files, charts, text and interactive previews."],
   ["contextTools", "context", "Read, hide and restore tool results."],
   ["orders", "sample_orders", "List 40 fictional orders."],
 ] as const;
@@ -199,11 +198,6 @@ export function AgentTools(p: {
           </For>
         </tbody>
       </table>
-      <Disclosure class="api-reference" label="JavaScript API reference">
-        <For each={javascriptAPI}>{(line) => <p>{line}</p>}</For>
-        <pre>{'const file = files.open("sales.csv")\nlet total = 0\nfor (const row of file.rows()) total += Number(row.amount)\nfiles.create("sum.json", JSON.stringify({total}))\nreturn total'}</pre>
-        <small>Files live in this tab until reload. Use files.create("tmp", text, {"{ temporary: true }"}) for a scratch file.</small>
-      </Disclosure>
     </>
   );
 }

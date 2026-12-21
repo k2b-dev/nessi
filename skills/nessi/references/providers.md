@@ -10,6 +10,16 @@ await complete(provider, request);
 for await (const event of provider.stream(request)) {}
 ```
 
+## Model discovery
+
+Use `listModels({ baseURL, apiKey, headers, signal, timeoutMs })` from
+`@k2b/nessi/ai` before selecting a model, or `provider.listModels()` on a
+built-in adapter. The default endpoint is `{baseURL}/models`. For Anthropic,
+pass `format: "anthropic"` and include `/v1` in the base URL. For Ollama,
+pass `format: "ollama"` and the server root. Each entry has an `id`.
+Treat `kind`, `label`, `contextWindow` and `outputTokenLimit` as optional.
+Check `ProviderError.status` for rejected keys and `kind` for timeouts.
+
 ## Audio transcription
 
 Use `openAICompatibleTranscription(model, options)` from `@k2b/nessi/ai` for
@@ -41,7 +51,8 @@ const { text } = await speech.transcribe({
   Blobs that need an extension; otherwise the basename is preserved without local directories.
 - `language` is optional (for example `de`); omission allows detection.
   `prompt` is an optional context hint subject to model support.
-- Results contain only `{ text: string }`. Errors reject; cancellation uses the
+- Results contain `{ text: string, usage?: Usage }`. Set `pricing: { currency, audioPerSecond }`
+  and pass `audioSeconds` as a fallback for missing gateway duration. Cancellation uses the
   signal reason. There is no default timeout or automatic retry.
 - Do not promise timestamps, speaker identification, transcoding or automatic
   file splitting. Formats, limits and optional fields depend on the service.

@@ -1,3 +1,4 @@
+import { savedPreview } from "./local-files";
 import { mapping } from "../pricing";
 import { z } from "zod";
 import {
@@ -9,6 +10,7 @@ import {
   directFields,
   modelSchema as model,
   maxSummaryChars,
+  maxPrompt,
   type Mode,
   type Kind,
   type Quota,
@@ -128,6 +130,7 @@ const stored = z.object({
         text: z.string(),
         tool: z.string().optional(),
         tools: z.array(toolRecord).optional(),
+        previews: z.array(savedPreview).optional(),
         toolOffsets: z.array(z.int().nonnegative()).optional(),
         compactions: z.array(z.union([z.int().nonnegative(), z.literal("manual")])).optional(),
         error: z.string().optional(),
@@ -161,8 +164,14 @@ export function transcriptionLanguage(preference: (typeof dictationLanguages)[nu
   const language = preference === "browser" ? locale.split("-")[0].toLowerCase() : preference;
   return /^[a-z]{2}$/.test(language) ? language : undefined;
 }
+// A reset clears the override, so new defaults and tool availability still apply.
+const promptOverride = z.string().max(maxPrompt).nullable().default(null);
 export const prefs = z.object({
+  systemPrompt: promptOverride,
+  compactPrompt: promptOverride,
+  followUpPrompt: promptOverride,
   language: z.enum(dictationLanguages).default("browser"),
+  suggestions: z.boolean().default(true),
   javascript: z.boolean().default(true),
   contextTools: z.boolean().default(true),
   discovery: z.boolean().default(true),
@@ -181,6 +190,26 @@ export const prefs = z.object({
   ...p,
   orders: p.orders ?? p.discovery,
 }));
+// Reserve browser storage for preferences and spending. Keep recent previews first.
+export function historyForStorage(history: Session[], remaining = 256 * 1024) {
+  let omitted = false;
+  const sessions = history.map(session => {
+    const turns = [...session.turns];
+    for (let i = turns.length - 1; i >= 0; i--) {
+      const { previews, ...turn } = turns[i];
+      if (!previews?.length) continue;
+      const size = JSON.stringify(previews).length;
+      if (size <= remaining) remaining -= size;
+      else {
+        turns[i] = turn;
+        omitted = true;
+      }
+    }
+    return { ...session, turns };
+  });
+  return { sessions, omitted };
+}
+
 export function load(read = (key: string) => localStorage.getItem("nessi." + key)) {
   const unavailable = new Set<string>();
   let skipped = false;
